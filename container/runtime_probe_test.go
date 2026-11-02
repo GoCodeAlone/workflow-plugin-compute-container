@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -208,10 +209,10 @@ func TestDockerCompatibleRuntimeProbeReportsSupportedProfiles(t *testing.T) {
 	if report.Status != core.RuntimeBackendSupported {
 		t.Fatalf("status = %q, want supported: %+v", report.Status, report)
 	}
-	if !slices.Equal(report.ExecutorProviders, []string{SandboxedCommandProviderName, SandboxedContainerBuildProviderName}) {
+	if !slices.Equal(report.ExecutorProviders, []string{SandboxedCommandProviderName}) {
 		t.Fatalf("executor providers = %+v", report.ExecutorProviders)
 	}
-	if len(report.Executors) != 2 {
+	if len(report.Executors) != 1 || report.Executors[0].Provider != SandboxedCommandProviderName {
 		t.Fatalf("executors = %+v", report.Executors)
 	}
 	for _, executor := range report.Executors {
@@ -342,7 +343,7 @@ func TestManagedContainerdRuntimeProbeAttachesBundleAndScopedNamespace(t *testin
 			},
 		},
 	}, time.Unix(1_700_000_000, 0).UTC())
-	probe.Options.ConformanceWorkspace = "/tmp/wfcompute-runtime-probe-test"
+	probe.Options.ConformanceWorkspace = runtimeProbeFixtureWorkspace()
 
 	report := probe.Probe(context.Background())
 
@@ -381,7 +382,7 @@ func TestManagedContainerdRuntimeProbeRequiresScopedEvidence(t *testing.T) {
 			},
 		},
 	}, time.Unix(1_700_000_000, 0).UTC())
-	probe.Options.ConformanceWorkspace = "/tmp/wfcompute-runtime-probe-test"
+	probe.Options.ConformanceWorkspace = runtimeProbeFixtureWorkspace()
 
 	report := probe.Probe(context.Background())
 
@@ -439,9 +440,9 @@ func TestRuntimeBackendProbeRunsConformanceWithWorkspaceEnvAndReadOnlyRoot(t *te
 		if strings.HasPrefix(call, "podman run ") {
 			for _, want := range []string{
 				"--network none",
-				"-v /tmp/wfcompute-runtime-probe-test:/workspace",
+				"-v " + runtimeProbeFixtureWorkspace() + ":/workspace:rw",
 				"-w /workspace",
-				"-e WFCOMPUTE_RUNTIME_PROBE=1",
+				"--env-file <probe-env>",
 				"--read-only",
 			} {
 				if !strings.Contains(call, want) {
@@ -556,6 +557,12 @@ func TestDockerCompatibleRuntimeProbeRealBackends(t *testing.T) {
 	t.Logf("runtime backend reports:\n%s", data)
 }
 
+// Qualification supplies a private TMPDIR. Keep every legacy fixture and its
+// expected command key inside that owned root, never a shared absolute /tmp path.
+func runtimeProbeFixtureWorkspace() string {
+	return filepath.Join(os.TempDir(), "wfcompute-runtime-probe-test")
+}
+
 func podmanProbeOptions(profiles []core.RuntimeProfile) RuntimeBackendProbeOptions {
 	return RuntimeBackendProbeOptions{
 		BackendID:            "podman-rootless",
@@ -565,7 +572,7 @@ func podmanProbeOptions(profiles []core.RuntimeProfile) RuntimeBackendProbeOptio
 		VersionArgs:          []string{"version", "--format", "{{.Client.Version}}"},
 		ConformanceImage:     defaultConformanceImageRef,
 		ConformanceCommand:   []string{defaultConformanceCommand},
-		ConformanceWorkspace: "/tmp/wfcompute-runtime-probe-test",
+		ConformanceWorkspace: runtimeProbeFixtureWorkspace(),
 		IsolationMode:        core.RuntimeIsolationUserNamespace,
 		InstallBurden:        core.RuntimeInstallSystemInstalled,
 		RuntimeProfiles:      profiles,
@@ -575,7 +582,24 @@ func podmanProbeOptions(profiles []core.RuntimeProfile) RuntimeBackendProbeOptio
 }
 
 func defaultRuntimeConformanceCommandKey(tool string) string {
-	return tool + " run --rm --pull never --log-driver none --memory 67108864 --cpus 0.25 --pids-limit 64 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --cap-drop ALL --security-opt no-new-privileges --network none -v /tmp/wfcompute-runtime-probe-test:/workspace -w /workspace -e WFCOMPUTE_RUNTIME_PROBE=1 --read-only " + defaultConformanceImageRef + " " + defaultConformanceCommand
+	return integratedConformanceCommandKey(tool, tool, nil)
+}
+
+func integratedConformanceCommandKey(command, tool string, scope []string) string {
+	args := append([]string{command}, scope...)
+	args = append(args, "run", "--rm", "--pull", "never", "--network", "none",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64",
+		"--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--log-driver", "none", "--read-only")
+	if tool == "podman" {
+		args = append(args, "--userns", "keep-id")
+	} else if tool == "nerdctl" {
+		args = append(args, "--userns", "host")
+	}
+	args = append(args, "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"--memory", "67108864", "--cpus", "0.25",
+		"-v", runtimeProbeFixtureWorkspace()+":/workspace:rw", "-w", "/workspace",
+		"--env-file", "<probe-env>", defaultConformanceImageRef, defaultConformanceCommand)
+	return strings.Join(args, " ")
 }
 
 func validRuntimeEvidenceJSON() string {
@@ -653,9 +677,7 @@ func validManagedRuntimeBundleDescriptor() core.ManagedRuntimeBundleDescriptor {
 
 func managedRuntimeConformanceCommandKey(command string) string {
 	digest := digestForRuntimeClaim("managed-containerd-linux-amd64", "distroless-static-v1", "scope")
-	return command + " --namespace wfcompute-" + digest[7:23] +
-		" run --rm --pull never --log-driver none --memory 67108864 --cpus 0.25 --pids-limit 64 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --cap-drop ALL --security-opt no-new-privileges --network none -v /tmp/wfcompute-runtime-probe-test:/workspace -w /workspace -e WFCOMPUTE_RUNTIME_PROBE=1 --read-only " +
-		defaultConformanceImageRef + " " + defaultConformanceCommand
+	return integratedConformanceCommandKey(command, "nerdctl", []string{"--namespace", "wfcompute-" + digest[7:23]})
 }
 
 func TestRuntimeProbeRedactsAuthFailures(t *testing.T) {
@@ -701,6 +723,15 @@ func (r *fakeRuntimeCommandRunner) Run(_ context.Context, name string, args ...s
 	normalized := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		if (args[i] == "--name" || args[i] == "--label") && i+1 < len(args) {
+			i++
+			continue
+		}
+		if args[i] == "--env-file" && i+1 < len(args) {
+			data, err := os.ReadFile(args[i+1])
+			if err != nil || string(data) != "WFCOMPUTE_RUNTIME_PROBE=1\n" {
+				return RuntimeCommandResult{}, errors.New("invalid synthetic probe env file")
+			}
+			normalized = append(normalized, "--env-file", "<probe-env>")
 			i++
 			continue
 		}

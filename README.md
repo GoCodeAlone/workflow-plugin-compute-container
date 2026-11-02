@@ -32,6 +32,21 @@ reports are only emitted after the runtime executable is found, version probing
 works, and the conformance command succeeds. Degraded and unsupported reports do
 not advertise executor providers or executor refs.
 
+Generic command conformance qualifies only an explicitly requested
+`sandboxed-oci-v1` profile and its command executor. It never qualifies
+`container-build-v1`, even if older callers request both profiles or provide
+build-looking evidence labels. Build-only requests return unsupported without
+running a command probe; mixed requests can retain command support. A separate
+protected build-conformance contract is required before advertising a builder.
+Existing container-build execution adapters remain available, but this generic
+probe is not their qualification mechanism.
+
+`isolation_mode` remains configured metadata required by the existing report
+schema. Reports explicitly state that topology was not measured. Runtime names,
+version checks and generic conformance do not establish VM locality, rootless
+operation, confidentiality or attestation. Changing topology qualification and
+admission requires a separate protocol/policy decision.
+
 The `ManagedContainerdRuntimeProbes` helper builds target-aware probes from the
 managed runtime bundle catalog and an explicit agent-managed install root. The
 initial managed bundle target is Linux amd64 and is pinned to
@@ -67,10 +82,18 @@ image, matching the compute-agent direct probe command convention for distroless
 probe images. A raw upstream distroless base image will usually return a
 degraded report until a purpose-built probe binary image is supplied.
 
-Conformance commands run with `--network none`, a temporary workspace mounted at
-`/workspace`, `WFCOMPUTE_RUNTIME_PROBE=1`, and a read-only root filesystem. The
-probe image must emit a `RuntimeBackendEvidence` JSON payload proving workspace,
-network, env, proof, and cleanup behavior under those constraints.
+Conformance commands share protected command preparation with a fixed probe
+profile: offline networking, no pulls or daemon logs, 64 MiB memory, 0.25 CPU,
+64 PIDs, 16 MiB tmpfs, read-only root and an owned workspace. Name/owner labels,
+namespace and host-user construction use the same protected builder. The probe
+marker uses a temporary env file; removal failures degrade the report and clear
+executor eligibility. Runtime env-file cleanup failures are returned alongside
+primary errors without exposing private filenames. Workspace restoration and
+full workspace cleanup reporting remain separate limitations.
+
+The probe image must emit a `RuntimeBackendEvidence` JSON payload for workspace,
+network, env, proof, and cleanup behavior under that profile. This report does
+not attest daemon topology or host-untrusted workload confidentiality.
 
 ## Verification
 

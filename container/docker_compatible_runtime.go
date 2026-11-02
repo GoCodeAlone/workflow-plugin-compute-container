@@ -65,7 +65,7 @@ func (r DockerSandboxRuntime) Available(ctx context.Context) error {
 	return err
 }
 
-func (r DockerSandboxRuntime) Run(ctx context.Context, req SandboxRunRequest) (SandboxRunResult, error) {
+func (r DockerSandboxRuntime) Run(ctx context.Context, req SandboxRunRequest) (result SandboxRunResult, runErr error) {
 	timeout := defaultDuration(req.Timeout, time.Minute)
 	if req.Limits.RuntimeSeconds > 0 && time.Duration(req.Limits.RuntimeSeconds)*time.Second < timeout {
 		timeout = time.Duration(req.Limits.RuntimeSeconds) * time.Second
@@ -80,7 +80,7 @@ func (r DockerSandboxRuntime) Run(ctx context.Context, req SandboxRunRequest) (S
 	if err != nil {
 		return SandboxRunResult{}, err
 	}
-	defer cleanup()
+	defer func() { runErr = errors.Join(runErr, cleanup()) }()
 	runner := r.Runner
 	if runner == nil {
 		runner = ExecDockerCommandRunner{MaxOutputBytes: req.Limits.OutputBytes}
@@ -111,7 +111,7 @@ func (r DockerSandboxRuntime) Run(ctx context.Context, req SandboxRunRequest) (S
 	if measureErr != nil {
 		err = errors.Join(err, fmt.Errorf("sandbox workspace accounting incomplete: %w", measureErr))
 	}
-	result := SandboxRunResult{ExitCode: commandExitCode(err), Stdout: out, Stderr: stderr, ResourceUsage: core.ResourceUsage{OutputBytes: int64(len(out) + len(stderr)), WorkspaceBytes: workspaceBytes}}
+	result = SandboxRunResult{ExitCode: commandExitCode(err), Stdout: out, Stderr: stderr, ResourceUsage: core.ResourceUsage{OutputBytes: int64(len(out) + len(stderr)), WorkspaceBytes: workspaceBytes}}
 	result.OutputCapture = OutputCaptureMetadata{Complete: true, StdoutOriginalSizeBytes: int64(len(out)), StderrOriginalSizeBytes: int64(len(stderr))}
 	if capture != nil {
 		result.OutputCapture = capture.CaptureMetadata()
@@ -132,12 +132,28 @@ func (r DockerSandboxRuntime) commandRunner() DockerCommandRunner {
 	return ExecDockerCommandRunner{}
 }
 
-func (r DockerSandboxRuntime) prepareRun(req SandboxRunRequest) (dockerRunSpec, func(), error) {
+func (r DockerSandboxRuntime) prepareRun(req SandboxRunRequest) (dockerRunSpec, func() error, error) {
 	return r.prepareRunContext(context.Background(), req)
 }
 
-func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req SandboxRunRequest) (dockerRunSpec, func(), error) {
-	cleanup := func() {}
+func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req SandboxRunRequest) (dockerRunSpec, func() error, error) {
+	return r.prepareRunProfileContext(ctx, req, false)
+}
+
+// prepareProbeRunContext shares protected preparation while retaining the
+// existing, stricter conformance profile. No public tuning surface is added.
+func (r DockerSandboxRuntime) prepareProbeRunContext(ctx context.Context, req SandboxRunRequest) (dockerRunSpec, func() error, error) {
+	return r.prepareRunProfileContext(ctx, req, true)
+}
+
+func (r DockerSandboxRuntime) prepareRunProfileContext(ctx context.Context, req SandboxRunRequest, probe bool) (spec dockerRunSpec, cleanup func() error, err error) {
+	cleanup = noSandboxCleanup
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, cleanup())
+			cleanup = noSandboxCleanup
+		}
+	}()
 	tool := firstNonEmpty(r.Tool, "docker")
 	if strings.TrimSpace(req.Workspace) == "" {
 		return dockerRunSpec{}, cleanup, errors.New("workspace is required for sandboxed-command")
@@ -158,17 +174,23 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 		if err != nil {
 			return dockerRunSpec{}, cleanup, err
 		}
-		cleanup = restore
-	} else if tool == "nerdctl" && !req.ReadOnlyWorkspace {
+		cleanup = func() error { restore(); return nil }
+	} else if tool == "nerdctl" && !req.ReadOnlyWorkspace && !probe {
 		restore, err := makeWorkspaceSandboxWritable(workspace)
 		if err != nil {
 			return dockerRunSpec{}, cleanup, err
 		}
-		cleanup = restore
+		cleanup = func() error { restore(); return nil }
 	}
 	network := sandboxNetwork(req.Network)
 	if network == "" {
 		return dockerRunSpec{}, cleanup, fmt.Errorf("unsupported sandbox network %q", req.Network)
+	}
+	// Probe workspaces are already prepared by runtimeBackendConformanceWorkspace;
+	// avoid adding a recursive host-tree permission walk to its bounded path.
+	pidsLimit, tmpfs := "256", "/tmp:rw,noexec,nosuid,nodev,size=64m"
+	if probe {
+		pidsLimit, tmpfs = "64", "/tmp:rw,noexec,nosuid,nodev,size=16m"
 	}
 	args := []string{
 		"run",
@@ -177,20 +199,18 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 		"--network", network,
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
-		"--pids-limit", "256",
-		"--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
+		"--pids-limit", pidsLimit,
+		"--tmpfs", tmpfs,
 	}
-	if req.ReadOnlyWorkspace {
+	if req.ReadOnlyWorkspace || probe {
 		args = append(args, "--log-driver", "none")
 	}
 	containerName, err := newSandboxContainerName()
 	if err != nil {
-		cleanup()
 		return dockerRunSpec{}, cleanup, err
 	}
 	owner, err := newSandboxOwner()
 	if err != nil {
-		cleanup()
 		return dockerRunSpec{}, cleanup, err
 	}
 	args = append(args, "--name", containerName, "--label", sandboxOwnerLabel+"="+owner)
@@ -202,14 +222,12 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 	}
 	for _, capability := range req.AddCapabilities {
 		if err := validateDockerCapability(req, capability); err != nil {
-			cleanup()
 			return dockerRunSpec{}, cleanup, err
 		}
 		args = append(args, "--cap-add", capability)
 	}
 	for _, tmpfs := range req.ExtraTmpfs {
 		if err := validateDockerTmpfs(req, tmpfs); err != nil {
-			cleanup()
 			return dockerRunSpec{}, cleanup, err
 		}
 		args = append(args, "--tmpfs", tmpfs)
@@ -236,7 +254,6 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 	}
 	workingDir, err := sandboxWorkingDir(req.WorkingDir)
 	if err != nil {
-		cleanup()
 		return dockerRunSpec{}, cleanup, err
 	}
 	mode := "rw"
@@ -247,7 +264,6 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 	for _, mount := range req.DataMounts {
 		hostPath, containerPath, err := validateSandboxMount(mount)
 		if err != nil {
-			cleanup()
 			return dockerRunSpec{}, cleanup, err
 		}
 		mode := "rw"
@@ -258,7 +274,6 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 	}
 	envFile, envCleanup, err := writeDockerEnvFile(req.Env)
 	if err != nil {
-		cleanup()
 		return dockerRunSpec{}, cleanup, err
 	}
 	cleanup = joinCleanup(cleanup, envCleanup)
@@ -267,7 +282,6 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 	}
 	if req.CommandOverridesEntrypoint {
 		if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
-			cleanup()
 			return dockerRunSpec{}, cleanup, errors.New("entrypoint override requires a command")
 		}
 		args = append(args, "--entrypoint", "")
@@ -276,7 +290,6 @@ func (r DockerSandboxRuntime) prepareRunContext(ctx context.Context, req Sandbox
 	args = append(args, req.Command...)
 	runtimeScope, err := validateRuntimeScope(tool, req.RuntimeScope)
 	if err != nil {
-		cleanup()
 		return dockerRunSpec{}, cleanup, err
 	}
 	return dockerRunSpec{Tool: tool, RuntimeArgs: runtimeScope.Args, Args: args, EnvFile: envFile, ContainerName: containerName, Owner: owner}, cleanup, nil
@@ -439,10 +452,27 @@ func dockerSandboxWritableDirMode(mode os.FileMode) os.FileMode {
 	return (mode | 0o003) & 0o777
 }
 
-func joinCleanup(first func(), second func()) func() {
-	return func() {
-		second()
-		first()
+func noSandboxCleanup() error { return nil }
+
+type sandboxEnvFileError struct {
+	operation string
+	cause     error
+}
+
+func (e *sandboxEnvFileError) Error() string { return e.operation + " sandbox env file failed" }
+func (e *sandboxEnvFileError) Unwrap() error { return e.cause }
+
+func sandboxEnvError(operation string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return &sandboxEnvFileError{operation: operation, cause: cause}
+}
+
+func joinCleanup(first func() error, second func() error) func() error {
+	return func() error {
+		secondErr := second()
+		return errors.Join(secondErr, first())
 	}
 }
 
@@ -472,29 +502,33 @@ func validateDockerTmpfs(req SandboxRunRequest, value string) error {
 	return nil
 }
 
-func writeDockerEnvFile(env map[string]string) (string, func(), error) {
-	cleanup := func() {}
+func writeDockerEnvFile(env map[string]string) (string, func() error, error) {
+	cleanup := noSandboxCleanup
 	if len(env) == 0 {
 		return "", cleanup, nil
 	}
 	file, err := os.CreateTemp("", "wfcompute-sandbox-env-*")
 	if err != nil {
-		return "", cleanup, fmt.Errorf("create sandbox env file: %w", err)
+		return "", cleanup, sandboxEnvError("create", err)
 	}
 	path := file.Name()
-	cleanup = func() { _ = os.Remove(path) }
+	cleanup = func() error {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return sandboxEnvError("remove", err)
+		}
+		return nil
+	}
+	abort := func(cause error) (string, func() error, error) {
+		return "", noSandboxCleanup, errors.Join(cause, sandboxEnvError("close", file.Close()), cleanup())
+	}
 	if err := os.Chmod(path, 0o600); err != nil {
-		_ = file.Close()
-		cleanup()
-		return "", func() {}, fmt.Errorf("chmod sandbox env file: %w", err)
+		return abort(sandboxEnvError("chmod", err))
 	}
 	writer := bufio.NewWriter(file)
 	keys := make([]string, 0, len(env))
 	for key := range env {
 		if err := validateDockerEnvName(key); err != nil {
-			_ = file.Close()
-			cleanup()
-			return "", func() {}, err
+			return abort(err)
 		}
 		keys = append(keys, key)
 	}
@@ -502,24 +536,17 @@ func writeDockerEnvFile(env map[string]string) (string, func(), error) {
 	for _, key := range keys {
 		value := env[key]
 		if strings.ContainsAny(value, "\x00\r\n") {
-			_ = file.Close()
-			cleanup()
-			return "", func() {}, fmt.Errorf("sandbox env %q contains unsupported newline or NUL", key)
+			return abort(fmt.Errorf("sandbox env %q contains unsupported newline or NUL", key))
 		}
 		if _, err := fmt.Fprintf(writer, "%s=%s\n", key, value); err != nil {
-			_ = file.Close()
-			cleanup()
-			return "", func() {}, fmt.Errorf("write sandbox env file: %w", err)
+			return abort(sandboxEnvError("write", err))
 		}
 	}
 	if err := writer.Flush(); err != nil {
-		_ = file.Close()
-		cleanup()
-		return "", func() {}, fmt.Errorf("flush sandbox env file: %w", err)
+		return abort(sandboxEnvError("flush", err))
 	}
 	if err := file.Close(); err != nil {
-		cleanup()
-		return "", func() {}, fmt.Errorf("close sandbox env file: %w", err)
+		return "", noSandboxCleanup, errors.Join(sandboxEnvError("close", err), cleanup())
 	}
 	return path, cleanup, nil
 }

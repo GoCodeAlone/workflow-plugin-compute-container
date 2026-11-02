@@ -96,7 +96,7 @@ func DockerCompatibleRuntimeProbes(runner RuntimeCommandRunner, generatedAt time
 	if runner == nil {
 		runner = ExecRuntimeCommandRunner{}
 	}
-	profiles := []core.RuntimeProfile{core.RuntimeProfileSandboxedOCI, core.RuntimeProfileContainerBuild}
+	profiles := []core.RuntimeProfile{core.RuntimeProfileSandboxedOCI}
 	return []RuntimeBackendProbe{
 		{
 			Options: RuntimeBackendProbeOptions{
@@ -156,7 +156,7 @@ func ManagedContainerdRuntimeProbe(installation *ManagedRuntimeInstallation, run
 	if runner == nil {
 		runner = ExecRuntimeCommandRunner{}
 	}
-	profiles := []core.RuntimeProfile{core.RuntimeProfileSandboxedOCI, core.RuntimeProfileContainerBuild}
+	profiles := []core.RuntimeProfile{core.RuntimeProfileSandboxedOCI}
 	backendID := "managed-containerd"
 	command := ""
 	var bundle *core.ManagedRuntimeBundleDescriptor
@@ -223,7 +223,7 @@ func ManagedRuntimeScopeName(parts ...string) string {
 	return "wfcompute-" + digest[7:23]
 }
 
-func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendReport {
+func (p RuntimeBackendProbe) Probe(ctx context.Context) (report core.RuntimeBackendReport) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	opts := p.Options.withDefaults()
@@ -231,7 +231,7 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 	if runner == nil {
 		runner = ExecRuntimeCommandRunner{}
 	}
-	report := core.RuntimeBackendReport{
+	report = core.RuntimeBackendReport{
 		ProtocolVersion:     core.Version,
 		BackendID:           opts.BackendID,
 		Family:              opts.Family,
@@ -241,9 +241,17 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 		Status:              core.RuntimeBackendUnsupported,
 		IsolationMode:       opts.IsolationMode,
 		InstallBurden:       opts.InstallBurden,
-		RuntimeProfiles:     slices.Clone(opts.RuntimeProfiles),
+		RuntimeProfiles:     commandConformanceRuntimeProfiles(opts.RuntimeProfiles),
 		ConformanceProfiles: slices.Clone(opts.ConformanceProfiles),
 		GeneratedAt:         opts.GeneratedAt,
+		Constraints: []string{
+			"generic command conformance does not qualify container builds",
+			"isolation_mode is configured metadata; topology was not measured",
+		},
+	}
+	if len(report.RuntimeProfiles) == 0 {
+		report.Reason = "no requested runtime profile is qualified by generic command conformance"
+		return report
 	}
 	if opts.InstallBurden == core.RuntimeInstallBundled {
 		if opts.ManagedBundle == nil {
@@ -274,6 +282,19 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 			report.Arch = opts.ManagedBundle.Arch
 		}
 	}
+	// Resolve CLI syntax only; this does not infer daemon topology. Execute
+	// the configured command path for both execution and owned cleanup.
+	tool := string(opts.Tool)
+	if tool == "" {
+		tool = strings.TrimSuffix(filepath.Base(opts.Command), ".exe")
+	}
+	switch tool {
+	case "docker", "podman", "nerdctl":
+	default:
+		report.Status = core.RuntimeBackendDegraded
+		report.Reason = "runtime conformance tool unsupported"
+		return report
+	}
 	if _, err := runner.LookPath(opts.Command); err != nil {
 		report.Reason = "runtime executable is unavailable"
 		return report
@@ -295,46 +316,34 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 		return report
 	}
 	defer cleanup()
-	name, nameErr := newSandboxContainerName()
-	if nameErr != nil {
+	spec, cleanupRun, err := (DockerSandboxRuntime{Tool: tool}).prepareProbeRunContext(ctx, SandboxRunRequest{
+		Image: opts.ConformanceImage, Command: slices.Clone(opts.ConformanceCommand),
+		Workspace: workspace, RuntimeScope: ContainerRuntimeScope{Args: slices.Clone(opts.RuntimeScopeArgs)},
+		Env: map[string]string{"WFCOMPUTE_RUNTIME_PROBE": "1"}, Network: SandboxNetworkNone,
+		Limits: core.ResourceLimits{MemoryBytes: 64 << 20, CPUPercent: 25},
+	})
+	if err != nil {
 		report.Status = core.RuntimeBackendDegraded
-		report.Reason = "runtime probe ownership unavailable"
+		report.Reason = redactRuntimeProbeDetail(fmt.Sprintf("runtime conformance preparation failed: %v", err))
 		return report
 	}
-	owner, ownerErr := newSandboxOwner()
-	if ownerErr != nil {
-		report.Status = core.RuntimeBackendDegraded
-		report.Reason = "runtime probe ownership unavailable"
-		return report
-	}
-	conformanceArgs := append([]string(nil), opts.RuntimeScopeArgs...)
-	conformanceArgs = append(conformanceArgs,
-		"run",
-		"--rm",
-		"--pull", "never",
-		"--log-driver", "none",
-		"--name", name,
-		"--label", sandboxOwnerLabel+"="+owner,
-		"--memory", "67108864",
-		"--cpus", "0.25",
-		"--pids-limit", "64",
-		"--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
-		"--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges",
-		"--network", SandboxNetworkNone,
-		"-v", workspace+":/workspace",
-		"-w", "/workspace",
-		"-e", "WFCOMPUTE_RUNTIME_PROBE=1",
-		"--read-only",
-		opts.ConformanceImage,
-	)
-	conformanceArgs = append(conformanceArgs, opts.ConformanceCommand...)
-	conformanceResult, err := runner.Run(ctx, opts.Command, conformanceArgs...)
+	defer func() {
+		if err := cleanupRun(); err != nil {
+			report.Status = core.RuntimeBackendDegraded
+			if report.Reason != "" {
+				report.Reason += "; "
+			}
+			report.Reason += "runtime conformance env cleanup failed"
+			report.ExecutorProviders, report.Executors = nil, nil
+			report.Evidence.Cleanup = false
+		}
+	}()
+	conformanceResult, err := runner.Run(ctx, opts.Command, spec.CommandArgs()...)
 	conformanceResult.Stdout, conformanceResult.Stderr, err = boundRunnerOutput(conformanceResult.Stdout, conformanceResult.Stderr, err, 0)
 	failurePrefix := "runtime conformance probe failed"
 	if err != nil || ctx.Err() != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cleanupErr := removeOwnedSandbox(cleanupCtx, probeCleanupRunner{runner: runner}, opts.Command, ContainerRuntimeScope{Args: opts.RuntimeScopeArgs}, name, owner)
+		cleanupErr := removeOwnedSandbox(cleanupCtx, probeCleanupRunner{runner: runner}, opts.Command, ContainerRuntimeScope{Args: spec.RuntimeArgs}, spec.ContainerName, spec.Owner)
 		cleanupCancel()
 		err = errors.Join(err, ctx.Err(), cleanupErr)
 	}
@@ -350,7 +359,7 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 		return report
 	}
 	report.Status = core.RuntimeBackendSupported
-	report.ExecutorProviders, report.Executors = executorClaimsForRuntimeProfiles(opts.RuntimeProfiles, report.Version)
+	report.ExecutorProviders, report.Executors = executorClaimsForRuntimeProfiles(report.RuntimeProfiles, report.Version)
 	report.Evidence = evidence
 	return report
 }
@@ -407,6 +416,18 @@ func runtimeBackendConformanceWorkspace(opts RuntimeBackendProbeOptions) (string
 	return dir, func() { _ = os.RemoveAll(dir) }, nil
 }
 
+// commandConformanceRuntimeProfiles is an intersection with this probe's actual
+// contract. Profile labels or a custom conformance command cannot qualify a
+// builder. A build-only request must not silently acquire command eligibility.
+func commandConformanceRuntimeProfiles(profiles []core.RuntimeProfile) []core.RuntimeProfile {
+	if slices.Contains(profiles, core.RuntimeProfileSandboxedOCI) {
+		return []core.RuntimeProfile{core.RuntimeProfileSandboxedOCI}
+	}
+	return nil
+}
+
+// executorClaimsForRuntimeProfiles only derives claims for generic command
+// conformance. Build execution needs a separate build qualification contract.
 func executorClaimsForRuntimeProfiles(profiles []core.RuntimeProfile, version string) ([]string, []core.ExecutorRef) {
 	var providers []string
 	var executors []core.ExecutorRef
@@ -415,9 +436,6 @@ func executorClaimsForRuntimeProfiles(profiles []core.RuntimeProfile, version st
 		case core.RuntimeProfileSandboxedOCI:
 			providers = append(providers, SandboxedCommandProviderName)
 			executors = append(executors, runtimeExecutorRef(SandboxedCommandProviderName, version, "command"))
-		case core.RuntimeProfileContainerBuild:
-			providers = append(providers, SandboxedContainerBuildProviderName)
-			executors = append(executors, runtimeExecutorRef(SandboxedContainerBuildProviderName, version, "container-build"))
 		}
 	}
 	return providers, executors
