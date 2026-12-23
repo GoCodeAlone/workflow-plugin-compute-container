@@ -9,16 +9,17 @@ cd "$repo_root"
 
 out_dir=".release/managed-runtime-bundles"
 bundle_id="managed-containerd-linux-amd64"
-release_tag="v2.3.1"
+release_tag="v2.4.4"
 source_base_url="https://github.com/containerd/nerdctl/releases/download/${release_tag}"
-artifact_name="nerdctl-full-2.3.1-linux-amd64.tar.gz"
-artifact_digest="7a0d8efcf55b10b57d831541266adb9c6ec3d55b44ec041c95f6eb994d1faab9"
-checksum_digest="8a0586ff11d4d5a5d19d59494a10af8c6d41dd95ca72ff347f62d5288bc5131a"
-signature_digest="f87400e0923e22eab251328bd210bb9e8d3bba2b58dbbb84699622474344d68c"
-trust_root_name="ChengyuZhu6.gpg"
-trust_root_url="https://github.com/ChengyuZhu6.gpg"
-trust_root_digest="812ecad48a498fe3fbda46805da3fb2e98328531e3aac3e171a63c9daa1d9206"
+artifact_name="nerdctl-full-2.4.4-linux-amd64.tar.gz"
+artifact_digest="736d77feb4f615641dfcc0f4d2a3c6a7aa015012e392a0771f18d1e68cf63772"
+checksum_digest="0f55a09af621768c68834e1fd89ff5df663a86216de5472fdbd023fab4b512b4"
+signature_digest="a8ed082d7516164265e02f6b5e8f84a3207a655d151696ec05046a32bcf0c41c"
+trust_root_name="AkihiroSuda.gpg"
+trust_root_url="https://github.com/AkihiroSuda.gpg"
+trust_root_digest="74d7c5d29b78a5967b0da91a2e9330b8a805fd1ea2c8a375dfae634ff85a6da0"
 manifest="${out_dir}/${bundle_id}.source.json"
+policy_digest="fef116e3e150b5dfbc6bcb5563b94c354a7aaa2f7290483caf03d9ecad899f14"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -47,6 +48,7 @@ curl -fsSL -o "${out_dir}/${trust_root_name}" "${trust_root_url}"
 require_digest "${out_dir}/SHA256SUMS" "$checksum_digest"
 require_digest "${out_dir}/SHA256SUMS.asc" "$signature_digest"
 require_digest "${out_dir}/${trust_root_name}" "$trust_root_digest"
+require_digest managed-runtime-cve-policy.json "$policy_digest"
 if ! grep -F "${artifact_digest}  ${artifact_name}" "${out_dir}/SHA256SUMS" >/dev/null; then
   printf 'managed runtime artifact %s with digest %s not found in SHA256SUMS\n' "$artifact_name" "$artifact_digest" >&2
   exit 1
@@ -69,3 +71,4 @@ cat > "$manifest" <<EOF
 EOF
 sha256_file "$manifest" > "${manifest}.sha256"
 cp managed-runtime-bundles.json "${out_dir}/managed-runtime-bundles.json"
+cp managed-runtime-cve-policy.json "${out_dir}/managed-runtime-cve-policy.json"

@@ -117,18 +117,18 @@ func TestPluginJSONReferencesRuntimeAdapters(t *testing.T) {
 	if _, err := bundleCatalog.Bundle("managed-containerd-linux-amd64", bundleCatalog.GeneratedAt); err != nil {
 		t.Fatalf("managed runtime bundle catalog invalid: %v", err)
 	}
-	if bundleCatalog.ReleaseTag != "v2.3.1" ||
-		bundleCatalog.SourceBaseURL != "https://github.com/containerd/nerdctl/releases/download/v2.3.1" {
+	if bundleCatalog.ReleaseTag != "v2.4.4" ||
+		bundleCatalog.SourceBaseURL != "https://github.com/containerd/nerdctl/releases/download/v2.4.4" {
 		t.Fatalf("managed runtime bundle source metadata drifted: %+v", bundleCatalog)
 	}
 	if len(bundleCatalog.Bundles) != 1 {
 		t.Fatalf("managed runtime bundle catalog = %+v", bundleCatalog)
 	}
 	bundle := bundleCatalog.Bundles[0]
-	if bundle.ArtifactName != "nerdctl-full-2.3.1-linux-amd64.tar.gz" ||
-		bundle.ArtifactDigest != "sha256:7a0d8efcf55b10b57d831541266adb9c6ec3d55b44ec041c95f6eb994d1faab9" ||
-		bundle.ChecksumDigest != "sha256:8a0586ff11d4d5a5d19d59494a10af8c6d41dd95ca72ff347f62d5288bc5131a" ||
-		bundle.SignatureDigest != "sha256:f87400e0923e22eab251328bd210bb9e8d3bba2b58dbbb84699622474344d68c" {
+	if bundle.ArtifactName != "nerdctl-full-2.4.4-linux-amd64.tar.gz" ||
+		bundle.ArtifactDigest != "sha256:736d77feb4f615641dfcc0f4d2a3c6a7aa015012e392a0771f18d1e68cf63772" ||
+		bundle.ChecksumDigest != "sha256:0f55a09af621768c68834e1fd89ff5df663a86216de5472fdbd023fab4b512b4" ||
+		bundle.SignatureDigest != "sha256:a8ed082d7516164265e02f6b5e8f84a3207a655d151696ec05046a32bcf0c41c" {
 		t.Fatalf("managed runtime bundle descriptor is not pinned to the expected upstream asset: %+v", bundle)
 	}
 	bundlesText := string(bundlesData)
@@ -229,13 +229,13 @@ func TestManagedRuntimeBundlePackagingScriptMatchesCatalogPins(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"release_tag=\"v2.3.1\"",
-		"artifact_name=\"nerdctl-full-2.3.1-linux-amd64.tar.gz\"",
-		"artifact_digest=\"7a0d8efcf55b10b57d831541266adb9c6ec3d55b44ec041c95f6eb994d1faab9\"",
-		"checksum_digest=\"8a0586ff11d4d5a5d19d59494a10af8c6d41dd95ca72ff347f62d5288bc5131a\"",
-		"signature_digest=\"f87400e0923e22eab251328bd210bb9e8d3bba2b58dbbb84699622474344d68c\"",
-		"trust_root_url=\"https://github.com/ChengyuZhu6.gpg\"",
-		"trust_root_digest=\"812ecad48a498fe3fbda46805da3fb2e98328531e3aac3e171a63c9daa1d9206\"",
+		"release_tag=\"v2.4.4\"",
+		"artifact_name=\"nerdctl-full-2.4.4-linux-amd64.tar.gz\"",
+		"artifact_digest=\"736d77feb4f615641dfcc0f4d2a3c6a7aa015012e392a0771f18d1e68cf63772\"",
+		"checksum_digest=\"0f55a09af621768c68834e1fd89ff5df663a86216de5472fdbd023fab4b512b4\"",
+		"signature_digest=\"a8ed082d7516164265e02f6b5e8f84a3207a655d151696ec05046a32bcf0c41c\"",
+		"trust_root_url=\"https://github.com/AkihiroSuda.gpg\"",
+		"trust_root_digest=\"74d7c5d29b78a5967b0da91a2e9330b8a805fd1ea2c8a375dfae634ff85a6da0\"",
 		"grep -F \"${artifact_digest}  ${artifact_name}\"",
 	} {
 		if !strings.Contains(string(script), want) {

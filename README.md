@@ -19,6 +19,15 @@ from `plugin.json` through `runtimeAdaptersRef`.
 Managed runtime bundle metadata is published in `managed-runtime-bundles.json`
 and referenced from `plugin.json` through `managedRuntimeBundlesRef`.
 
+The bundle CVE policy is recorded in `managed-runtime-cve-policy.json`, whose
+SHA-256 is pinned in the catalog and verified during release packaging. The
+reviewed v2.4.4 release rotates the stable signing key to the upstream
+maintainer fingerprint `C020EA876CE4E06C7AB95AEF49524C6F9F638F1A` and raises
+the minimum to v2.4.4. This does not revoke the old signer. Re-review before
+2027-03-23 or sooner on a relevant advisory or revocation. Existing installed
+workers require a separately verified compatible runtime package; publishing
+metadata alone does not upgrade them.
+
 ## Runtime Backend Probes
 
 The `container` package can probe Docker-compatible runtimes through
@@ -35,7 +44,7 @@ not advertise executor providers or executor refs.
 The `ManagedContainerdRuntimeProbes` helper builds target-aware probes from the
 managed runtime bundle catalog and an explicit agent-managed install root. The
 initial managed bundle target is Linux amd64 and is pinned to
-`containerd/nerdctl` `v2.3.1` `nerdctl-full-2.3.1-linux-amd64.tar.gz`. Agents
+`containerd/nerdctl` `v2.4.4` `nerdctl-full-2.4.4-linux-amd64.tar.gz`. Agents
 must only advertise this backend after the bundle descriptor validates for the
 current OS/architecture, the pinned runtime has been downloaded and extracted
 into the agent-managed install root, the helper resolves an absolute
