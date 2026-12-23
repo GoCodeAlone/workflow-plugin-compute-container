@@ -27,8 +27,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: GoCodeAlone/setup-wfctl@bcd880980f5bbe8d192d0c20ff6279d25331f956
+      - uses: GoCodeAlone/setup-wfctl@544467d2d1f47cf0b4a59fd98b52fe8fd2750572 # v1.1.4
         with:
-          version: v0.64.7
+          version: v0.88.3
       - name: Validate plugin contract
         run: wfctl plugin validate-contract .

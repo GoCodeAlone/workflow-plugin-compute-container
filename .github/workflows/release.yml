@@ -15,9 +15,9 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: GoCodeAlone/setup-wfctl@bcd880980f5bbe8d192d0c20ff6279d25331f956
+      - uses: GoCodeAlone/setup-wfctl@544467d2d1f47cf0b4a59fd98b52fe8fd2750572 # v1.1.4
         with:
-          version: v0.64.7
+          version: v0.88.3
       - name: Validate plugin contract for publish
         run: wfctl plugin validate-contract --for-publish --tag "${{ github.ref_name }}" .
       - uses: goreleaser/goreleaser-action@v7
@@ -29,15 +29,24 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify capabilities
         run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
           RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          BIN=$(jq -r --arg arch "$RUNNER_ARCH" \
-            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("workflow-plugin-compute-container")))] | .[0].path // ""' \
-            dist/artifacts.json)
-          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
-            echo "::warning::No matching linux/$RUNNER_ARCH workflow-plugin-compute-container binary in dist/artifacts.json; skipping verify-capabilities"
-            jq '.[] | {name, type, goos, goarch, path}' dist/artifacts.json
-            exit 0
-          fi
+          case "$RUNNER_ARCH" in amd64|arm64) ;; *) exit 1 ;; esac
+          BIN=$(jq -er --arg arch "$RUNNER_ARCH" '
+            [.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch
+              and .name=="workflow-plugin-compute-container" and .extra.ID=="workflow-plugin-compute-container")]
+            | if length != 1 then error("expected exactly one native plugin")
+              else .[0].path
+                | if type=="string" and length>0 then .
+                  else error("missing native plugin path") end
+              end
+          ' dist/artifacts.json)
+          test -f "$BIN"
+          test -r "$BIN"
+          test -x "$BIN"
+          test -f plugin.json
+          jq -e --arg version "${GITHUB_REF_NAME#v}" '.name == "workflow-plugin-compute-container" and .version == $version' plugin.json >/dev/null
           wfctl plugin verify-capabilities --binary "$BIN" .
       - name: Publish GitHub release
         if: ${{ success() }}
