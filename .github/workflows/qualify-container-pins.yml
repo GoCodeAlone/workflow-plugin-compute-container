@@ -116,6 +116,11 @@ jobs:
           test "$(git hash-object go.sum)" = a0111f242556b37eb2736e13bd315a801f2cabff
           test "$(git hash-object plugin.json)" = 46df614d309d6a3bad7d0dd2b9c35e8a711e8dea
           test "$(git hash-object managed-runtime-bundles.json)" = b14132195f2446b003beb8f2103a1978eaa9a44a
+          # The signed native Linux qualification added a direct test import
+          # of x/sys/unix; tidy must classify its already pinned version as
+          # direct, not select or introduce a new dependency version.
+          test "$(git hash-object container/managed_runtime_real_linux_amd64_test.go)" = 23ba0c05675cfb7837654c78bad23862aaa40f15
+          grep -Fx $'\t"golang.org/x/sys/unix"' container/managed_runtime_real_linux_amd64_test.go
           test "$(go version)" = 'go version go1.27.5 linux/amd64'
           scratch=$(mktemp -d "$RUNNER_TEMP/container-pin.XXXXXXXX")
           out="$RUNNER_TEMP/container-pin-receipt"
@@ -159,6 +164,12 @@ jobs:
           compare_file baseline-sum "$out/baseline.go.sum" go.sum
           mark baseline-requirements
           go mod edit -json > "$out/baseline.requirements.json"
+          mark baseline-xsys-authority
+          jq -e '[.Require[] | select(.Path == "golang.org/x/sys")] ==
+            [{Path:"golang.org/x/sys",Version:"v0.50.0",Indirect:true}]' "$out/baseline.requirements.json" >/dev/null
+          grep -Fx 'golang.org/x/sys v0.50.0' "$out/baseline.list"
+          grep -Fx 'golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=' "$out/baseline.go.sum"
+          grep -Fx 'golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=' "$out/baseline.go.sum"
 
           cd "$scratch/candidate"
           mark candidate-tidy
@@ -190,10 +201,11 @@ jobs:
             ([.Require[] | select(.Indirect != true) | {Path,Version}] | sort_by(.Path)) ==
               ([{Path:"github.com/GoCodeAlone/workflow",Version:"v0.96.1"},
                 {Path:"github.com/GoCodeAlone/workflow-plugin-compute-core",Version:"v0.12.1"},
-                {Path:"github.com/ProtonMail/go-crypto",Version:"v1.4.1"}] | sort_by(.Path))
+                {Path:"github.com/ProtonMail/go-crypto",Version:"v1.4.1"},
+                {Path:"golang.org/x/sys",Version:"v0.50.0"}] | sort_by(.Path))
           ' "$out/candidate.requirements.json" >/dev/null; then
             printf '::error::qualification refused stage=direct-requirements-contract\n' >&2
-            printf 'expected direct: Workflow v0.96.1, Core v0.12.1, ProtonMail go-crypto v1.4.1, Go 1.27.2; other module controls equal baseline\n' >&2
+            printf 'expected direct: Workflow v0.96.1, Core v0.12.1, ProtonMail go-crypto v1.4.1, existing x/sys v0.50.0 now direct (native test import), Go 1.27.2; other module controls equal baseline\n' >&2
             printf 'baseline requirements: ' >&2
             summary "$out/baseline.requirements.json" >&2 || true
             printf 'candidate requirements: ' >&2
@@ -204,11 +216,14 @@ jobs:
           grep -Fx 'github.com/GoCodeAlone/workflow v0.96.1' "$out/candidate.list"
           grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1' "$out/candidate.list"
           grep -Fx 'github.com/ProtonMail/go-crypto v1.4.1' "$out/candidate.list"
+          grep -Fx 'golang.org/x/sys v0.50.0' "$out/candidate.list"
           mark independent-selected-checksums
           grep -Fx 'github.com/GoCodeAlone/workflow v0.96.1 h1:4yT9l42WLRBrYDzd0ptyNlbo3yEMLhptTB+riRi+iAU=' go.sum
           grep -Fx 'github.com/GoCodeAlone/workflow v0.96.1/go.mod h1:64xyB9FoBZ1BfSE0YPRFsdrp0WImcLBCYyNhGZrAnnY=' go.sum
           grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1 h1:0QKc4+QkMigpVOsCLNtA2qsCalVTNNR7qBlhT8JtxPg=' go.sum
           grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1/go.mod h1:85N+8QZUF3qHl3NibVPUEuDJmCdUaj5yOXMmv/aQZU4=' go.sum
+          grep -Fx 'golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=' go.sum
+          grep -Fx 'golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=' go.sum
           mark workflow-origin
           go mod download -json github.com/GoCodeAlone/workflow@v0.96.1 |
             jq -e '{Path, Version, Sum, GoModSum, Origin} |
@@ -231,6 +246,7 @@ jobs:
           test "$(git hash-object managed-runtime-bundles.json)" = b14132195f2446b003beb8f2103a1978eaa9a44a
           compare_file unchanged-plugin-manifest "$scratch/baseline/plugin.json" plugin.json
           compare_file unchanged-managed-bundle "$scratch/baseline/managed-runtime-bundles.json" managed-runtime-bundles.json
+          compare_file unchanged-native-xsys-import "$scratch/baseline/container/managed_runtime_real_linux_amd64_test.go" container/managed_runtime_real_linux_amd64_test.go
           mark final-artifact-receipt
           cd "$out"
           for f in go.mod go.sum; do
