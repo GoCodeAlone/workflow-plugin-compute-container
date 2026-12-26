@@ -3,6 +3,7 @@
 package container
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -99,6 +100,14 @@ func TestManagedContainerdRuntimeRealQualification(t *testing.T) {
 	}
 	if n > maxProbeArchive || "sha256:"+hex.EncodeToString(digest.Sum(nil)) != archiveDigest {
 		t.Fatal("probe archive exceeds bound or digest does not match")
+	}
+	indexInput, err := os.Open(ownedArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexRef, err := qualificationArchiveIndexRef(indexInput)
+	if err := errors.Join(err, indexInput.Close()); err != nil {
+		t.Fatal(err)
 	}
 	installRoot := filepath.Join(root, "install")
 	if err := os.MkdirAll(installRoot, 0o700); err != nil {
@@ -254,7 +263,16 @@ func TestManagedContainerdRuntimeRealQualification(t *testing.T) {
 	if strings.TrimPrefix(actual, "v") != strings.TrimPrefix(bundle.Version, "v") {
 		t.Fatalf("actual installed nerdctl version %q does not match descriptor", actual)
 	}
+	scopedCtr := func(args ...string) (RuntimeCommandResult, error) {
+		return qualificationCommand(ctx, env, ctr, append([]string{"--address", socket, "--namespace", scope}, args...)...)
+	}
+	if err := qualificationExpectImageRefs(scopedCtr); err != nil {
+		t.Fatal("cleanup_unknown: before import: ", err)
+	}
 	run("load", "-i", ownedArchive)
+	if err := qualificationExpectImageRefs(scopedCtr, probeImageRef, indexRef); err != nil {
+		t.Fatal("cleanup_unknown: after import: ", err)
+	}
 	inspect := run("image", "inspect", probeImageRef)
 	var images []struct {
 		ID string `json:"Id"`
@@ -278,9 +296,16 @@ func TestManagedContainerdRuntimeRealQualification(t *testing.T) {
 	if got := strings.TrimSpace(string(run("ps", "-aq"))); got != "" {
 		t.Fatal("probe left a container in the owned namespace")
 	}
-	// The source fixture is the sole image in the isolated scope. Remove only
-	// that immutable reference; do not prune or touch a host/global daemon.
-	run("image", "rm", probeImageRef)
+	// nerdctl v2.4.4's OCI import also stores the top-level index as
+	// import@<index digest>. Removing its tagged manifest does not remove
+	// that separate reference. Delete only those two verified own refs,
+	// never an arbitrary image reported by the isolated daemon.
+	if err := qualificationCleanupImages(scopedCtr, func() error {
+		_, err := runner.Run(ctx, installed.CommandPath, "--namespace", scope, "image", "rm", probeImageRef)
+		return err
+	}, probeImageRef, indexRef); err != nil {
+		t.Fatal("cleanup_unknown: ", err)
+	}
 	namespaces, err := qualificationCommand(ctx, env, ctr, "--address", socket, "namespaces", "list", "-q")
 	if err != nil {
 		t.Fatal("cleanup_unknown: namespace enumeration failed")
@@ -321,6 +346,83 @@ func TestManagedContainerdRuntimeRealQualification(t *testing.T) {
 	cleanupKnown = true
 	t.Logf("rootful managed lifecycle qualification bundle=%s artifact=%s probe=%s image=%s namespace=%s report=%s", bundle.Version,
 		bundle.ArtifactDigest, archiveDigest, image, scope, report.Status)
+}
+
+// The archive has already been copied and its exact SHA256 verified in our
+// private root. The OCI importer stores index.json without rewriting bytes;
+// hash that exact member to derive the only permitted extra imported ref.
+func qualificationArchiveIndexRef(input io.Reader) (string, error) {
+	tr := tar.NewReader(input)
+	var ref string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", errors.New("invalid owned OCI archive")
+		}
+		if h.Name != "index.json" {
+			continue
+		}
+		if ref != "" || h.Typeflag != tar.TypeReg || h.Size <= 0 || h.Size > 1<<20 {
+			return "", errors.New("invalid owned OCI index member")
+		}
+		d := sha256.New()
+		n, err := io.Copy(d, tr)
+		if err != nil || n != h.Size {
+			return "", errors.New("incomplete owned OCI index member")
+		}
+		ref = "import@sha256:" + hex.EncodeToString(d.Sum(nil))
+	}
+	if ref == "" {
+		return "", errors.New("missing owned OCI index member")
+	}
+	return ref, nil
+}
+
+type qualificationScopedCommand func(...string) (RuntimeCommandResult, error)
+
+// ctr images list -q emits one exact reference per line. Reject duplicates,
+// foreign refs, missing expected refs and all command failures.
+func qualificationExpectImageRefs(ctr qualificationScopedCommand, want ...string) error {
+	result, err := ctr("images", "list", "-q")
+	if err != nil {
+		return errors.New("owned image census unavailable")
+	}
+	var got []string
+	if len(result.Stdout) != 0 {
+		got = strings.Split(strings.TrimSuffix(string(result.Stdout), "\n"), "\n")
+	}
+	slices.Sort(got)
+	want = slices.Clone(want)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		return errors.New("owned image census did not match exact expected refs")
+	}
+	return nil
+}
+
+func qualificationCleanupImages(ctr qualificationScopedCommand, deleteTag func() error, tag, indexRef string) error {
+	if tag != "localhost/wfcompute-managed-probe:qualification" || !strings.HasPrefix(indexRef, "import@") || !qualificationDigest(strings.TrimPrefix(indexRef, "import@")) {
+		return errors.New("unrecognized owned image identity")
+	}
+	if err := qualificationExpectImageRefs(ctr, tag, indexRef); err != nil {
+		return err
+	}
+	if err := deleteTag(); err != nil {
+		return errors.New("owned manifest tag removal failed")
+	}
+	if err := qualificationExpectImageRefs(ctr, indexRef); err != nil {
+		return err
+	}
+	// ctr delete returns zero on NotFound; require the exact affirmative
+	// removal receipt and then independently confirm the scope is empty.
+	removed, err := ctr("images", "rm", "--sync", indexRef)
+	if err != nil || string(removed.Stdout) != indexRef+"\n" {
+		return errors.New("owned OCI index ref removal unconfirmed")
+	}
+	return qualificationExpectImageRefs(ctr)
 }
 
 type qualificationRuntimeRunner struct {
