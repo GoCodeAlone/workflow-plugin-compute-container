@@ -47,6 +47,64 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          stage=initial
+          mark() { stage="$1"; printf 'QUALIFICATION_STAGE %s\n' "$stage"; }
+          trap 'rc=$?; printf "::error::qualification refused stage=%s rc=%s line=%s\n" "$stage" "$rc" "$LINENO" >&2; exit "$rc"' ERR
+
+          # Diagnostics are bounded summaries of public module metadata only,
+          # never entire graphs, local replacement paths, or environment data.
+          summary() {
+            jq -c '
+              def safe: if . == null then null elif type != "string" then "<redacted>"
+                elif test("^[A-Za-z0-9][A-Za-z0-9._+/@-]{0,127}$") then .
+                else "<redacted>" end;
+              def req: {path:(.Path|safe),version:(.Version|safe)};
+              {
+                module:(.Module.Path|safe), go:(.Go|safe), toolchain:(.Toolchain|safe),
+                direct_count:([.Require[]? | select(.Indirect != true)]|length),
+                direct:([.Require[]? | select(.Indirect != true) | req]|sort_by(.path)|.[:8]),
+                replace_count:((.Replace // [])|length),
+                replace:([.Replace[]? | {old:(.Old|req),
+                  new:{path:(if .New.Version == null or .New.Version == "" then "<local redacted>"
+                             else (.New.Path|safe) end),version:(.New.Version|safe)}}]|.[:4]),
+                exclude_count:((.Exclude // [])|length),
+                exclude:([.Exclude[]? | req]|.[:4]),
+                retract_count:((.Retract // [])|length),
+                retract:([.Retract[]? | {low:(.Low|safe),high:(.High|safe)}]|.[:4])
+              }' "$1"
+          }
+          compare_file() {
+            local label="$1" expected="$2" actual="$3"
+            mark "$label"
+            if cmp -s "$expected" "$actual"; then return 0; fi
+            printf '::error::exact file comparison refused: %s\n' "$label" >&2
+            printf 'expected bytes=%s sha256=%s\n' "$(wc -c < "$expected")" "$(sha256sum "$expected" | awk '{print $1}')" >&2
+            printf 'observed bytes=%s sha256=%s\n' "$(wc -c < "$actual")" "$(sha256sum "$actual" | awk '{print $1}')" >&2
+            case "$actual" in
+              go.mod)
+                if go mod edit -json "$expected" > "$scratch/expected-diagnostic.json" &&
+                   go mod edit -json "$actual" > "$scratch/actual-diagnostic.json"; then
+                  printf 'expected requirements: ' >&2
+                  summary "$scratch/expected-diagnostic.json" >&2 || true
+                  printf 'observed requirements: ' >&2
+                  summary "$scratch/actual-diagnostic.json" >&2 || true
+                fi
+                ;;
+              go.sum)
+                printf 'expected lines=%s; observed lines=%s\n' "$(wc -l < "$expected")" "$(wc -l < "$actual")" >&2
+                printf 'observed selected module checksums (bounded):\n' >&2
+                awk '$1=="github.com/GoCodeAlone/workflow" ||
+                     $1=="github.com/GoCodeAlone/workflow-plugin-compute-core" ||
+                     $1=="github.com/ProtonMail/go-crypto" {
+                       if (length($2)<=80 && length($3)==47 &&
+                           $2 ~ /^v[0-9A-Za-z.\/-]+$/ && $3 ~ /^h1:[A-Za-z0-9+\/=]+$/ && ++n<=8) print
+                     }' "$actual" >&2 || true
+                ;;
+            esac
+            exit 1
+          }
+
+          mark source-preflight
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$GITHUB_EVENT_NAME" = pull_request
           test "$GITHUB_REPOSITORY" = GoCodeAlone/workflow-plugin-compute-container
@@ -64,6 +122,7 @@ jobs:
           test ! -e "$out"
           mkdir "$out" "$scratch/baseline" "$scratch/candidate" "$scratch/modcache" "$scratch/gocache" "$scratch/gotmp"
           export GOMODCACHE="$scratch/modcache" GOCACHE="$scratch/gocache" GOTMPDIR="$scratch/gotmp"
+          mark baseline-archive
           git archive "$BASE" | tar -x -C "$scratch/baseline"
           git archive "$BASE" | tar -x -C "$scratch/candidate"
           cp go.mod "$out/baseline.go.mod"
@@ -74,6 +133,7 @@ jobs:
           # only to the isolated candidate; this harness never publishes it.
           printf '%s' 'ZGlmZiAtLWdpdCBhLy5naXRodWIvd29ya2Zsb3dzL2NpLnltbCBiLy5naXRodWIvd29ya2Zsb3dzL2NpLnltbAppbmRleCBkZTNkYTY5NTk5OWRjNTQ5ZDU2YmZlNjM3NDNhMzJjNTY4ZGIzZGE2Li45MDE2MThjOTk1Y2E0ZTMzODcxODNhN2Y0MDJmOWUzMGU4ZjQ1ZDEyIDEwMDY0NAotLS0gYS8uZ2l0aHViL3dvcmtmbG93cy9jaS55bWwKKysrIGIvLmdpdGh1Yi93b3JrZmxvd3MvY2kueW1sCkBAIC0xNCw2ICsxNCw3IEBAIGpvYnM6CiAgICAgICAtIHVzZXM6IGFjdGlvbnMvc2V0dXAtZ29AdjYKICAgICAgICAgd2l0aDoKICAgICAgICAgICBnby12ZXJzaW9uLWZpbGU6IGdvLm1vZAorICAgICAgICAgIGNhY2hlOiBmYWxzZQogICAgICAgLSBydW46IGdvIGJ1aWxkIC4vLi4uCiAgICAgICAtIHJ1bjogZ28gdGVzdCAuLy4uLiAtdiAtcmFjZSAtY291bnQ9MQogICAgICAgLSBydW46IGdvIHZldCAuLy4uLgpAQCAtMjcsOSArMjgsMTQgQEAgam9iczoKICAgICAgIC0gdXNlczogYWN0aW9ucy9zZXR1cC1nb0B2NgogICAgICAgICB3aXRoOgogICAgICAgICAgIGdvLXZlcnNpb24tZmlsZTogZ28ubW9kCi0gICAgICAtIHVzZXM6IEdvQ29kZUFsb25lL3NldHVwLXdmY3RsQDU0NDQ2N2QyZDFmNDdjZjBiNGE1OWZkOThiNTJmZThmZDI3NTA1NzIgIyB2MS4xLjQKKyAgICAgICAgICBjYWNoZTogZmFsc2UKKyAgICAgIC0gdXNlczogR29Db2RlQWxvbmUvc2V0dXAtd2ZjdGxAMmUwOTE1Y2M1MmRjMDUwYmQwMDRkZDIxMTZlZTE1MWY1YzI0M2RlNyAjIHYxLjMuMAogICAgICAgICB3aXRoOgotICAgICAgICAgIHZlcnNpb246IHYwLjg4LjMKKyAgICAgICAgICB2ZXJzaW9uOiB2MC45Ni4xCisgICAgICAgICAgaW5zdGFsbC1kaXI6ICR7eyBydW5uZXIudGVtcCB9fS93ZmN0bC1iaW4KKyAgICAgICAgICBleHBlY3RlZC1zaGEyNTY6IGRjNzczMWNkZTNhZWNlZWE5MWZjZjNmYjgyNWVlMTNhMzFlM2E1MThhZTVkM2YwMGQ4YWI5NTZlZTY3ZGIxYTEgIyBMaW51eCBhbWQ2NAorICAgICAgICAgIHVzZS1jYWNoZTogJ2ZhbHNlJworICAgICAgICAgIHNraXAtdXBkYXRlOiB0cnVlCiAgICAgICAtIG5hbWU6IFZhbGlkYXRlIHBsdWdpbiBjb250cmFjdAogICAgICAgICBydW46IHdmY3RsIHBsdWdpbiB2YWxpZGF0ZS1jb250cmFjdCAuCiAKZGlmZiAtLWdpdCBhLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sIGIvLmdpdGh1Yi93b3JrZmxvd3MvcmVsZWFzZS55bWwKaW5kZXggOWM2NzA4ZmY1NDYzMTRkNjQ3MTEyMzYzODQxOWRhMGJmNmEzMGVjNy4uMTFmYjcyY2NkNzRhNzkxNTJjNWYwNzI5ZGY3M2IyYThkNzU4NGUwMCAxMDA2NDQKLS0tIGEvLmdpdGh1Yi93b3JrZmxvd3MvcmVsZWFzZS55bWwKKysrIGIvLmdpdGh1Yi93b3JrZmxvd3MvcmVsZWFzZS55bWwKQEAgLTE1LDkgKzE1LDE0IEBAIGpvYnM6CiAgICAgICAtIHVzZXM6IGFjdGlvbnMvc2V0dXAtZ29AdjYKICAgICAgICAgd2l0aDoKICAgICAgICAgICBnby12ZXJzaW9uLWZpbGU6IGdvLm1vZAotICAgICAgLSB1c2VzOiBHb0NvZGVBbG9uZS9zZXR1cC13ZmN0bEA1NDQ0NjdkMmQxZjQ3Y2YwYjRhNTlmZDk4YjUyZmU4ZmQyNzUwNTcyICMgdjEuMS40CisgICAgICAgICAgY2FjaGU6IGZhbHNlCisgICAgICAtIHVzZXM6IEdvQ29kZUFsb25lL3NldHVwLXdmY3RsQDJlMDkxNWNjNTJkYzA1MGJkMDA0ZGQyMTE2ZWUxNTFmNWMyNDNkZTcgIyB2MS4zLjAKICAgICAgICAgd2l0aDoKLSAgICAgICAgICB2ZXJzaW9uOiB2MC44OC4zCisgICAgICAgICAgdmVyc2lvbjogdjAuOTYuMQorICAgICAgICAgIGluc3RhbGwtZGlyOiAke3sgcnVubmVyLnRlbXAgfX0vd2ZjdGwtYmluCisgICAgICAgICAgZXhwZWN0ZWQtc2hhMjU2OiBkYzc3MzFjZGUzYWVjZWVhOTFmY2YzZmI4MjVlZTEzYTMxZTNhNTE4YWU1ZDNmMDBkOGFiOTU2ZWU2N2RiMWExICMgTGludXggYW1kNjQKKyAgICAgICAgICB1c2UtY2FjaGU6ICdmYWxzZScKKyAgICAgICAgICBza2lwLXVwZGF0ZTogdHJ1ZQogICAgICAgLSBuYW1lOiBWYWxpZGF0ZSBwbHVnaW4gY29udHJhY3QgZm9yIHB1Ymxpc2gKICAgICAgICAgcnVuOiB3ZmN0bCBwbHVnaW4gdmFsaWRhdGUtY29udHJhY3QgLS1mb3ItcHVibGlzaCAtLXRhZyAiJHt7IGdpdGh1Yi5yZWZfbmFtZSB9fSIgLgogICAgICAgLSB1c2VzOiBnb3JlbGVhc2VyL2dvcmVsZWFzZXItYWN0aW9uQHY3CmRpZmYgLS1naXQgYS9nby5tb2QgYi9nby5tb2QKaW5kZXggNjYxOWE4MGNkMzU2N2NlODA1ZTU1ZDMxNjAwNzhkYzFiZGQ0ZDQzMi4uNTk5MTc1YzIyYzYwYzk1MTRhZTRmMjJkMjMxNjU1OTYxZTU4ZWUzMiAxMDA2NDQKLS0tIGEvZ28ubW9kCisrKyBiL2dvLm1vZApAQCAtMyw4ICszLDggQEAgbW9kdWxlIGdpdGh1Yi5jb20vR29Db2RlQWxvbmUvd29ya2Zsb3ctcGx1Z2luLWNvbXB1dGUtY29udGFpbmVyCiBnbyAxLjI3LjIKIAogcmVxdWlyZSAoCi0JZ2l0aHViLmNvbS9Hb0NvZGVBbG9uZS93b3JrZmxvdyB2MC44OC4zCi0JZ2l0aHViLmNvbS9Hb0NvZGVBbG9uZS93b3JrZmxvdy1wbHVnaW4tY29tcHV0ZS1jb3JlIHYwLjkuMgorCWdpdGh1Yi5jb20vR29Db2RlQWxvbmUvd29ya2Zsb3cgdjAuOTYuMQorCWdpdGh1Yi5jb20vR29Db2RlQWxvbmUvd29ya2Zsb3ctcGx1Z2luLWNvbXB1dGUtY29yZSB2MC4xMi4xCiAJZ2l0aHViLmNvbS9Qcm90b25NYWlsL2dvLWNyeXB0byB2MS40LjEKICkKIAo=' | base64 -d > "$out/source-input.patch"
           printf '%s  %s\n' 69527cb90e9aff8ef0318c9e4c06157cd07efeb67f7427a5651b5e44d1d59be5 "$out/source-input.patch" | sha256sum -c -
+          mark frozen-patch-apply
           git -C "$scratch/candidate" apply --check "$out/source-input.patch"
           git -C "$scratch/candidate" apply "$out/source-input.patch"
           test "$(git -C "$scratch/candidate" hash-object go.mod)" = 599175c22c60c9514ae4f22d231655961e58ee32
@@ -82,6 +142,7 @@ jobs:
           test "$(git -C "$scratch/candidate" hash-object .github/workflows/release.yml)" = 11fb72ccd74a79152c5f0729df73b2a8d7584e00
           # Independently reconstruct the exact frozen tree in a scratch
           # index against the checked-out base, without changing its index.
+          mark frozen-tree-reconstruction
           (
             export GIT_INDEX_FILE="$scratch/frozen.index"
             git read-tree "$BASE"
@@ -90,28 +151,39 @@ jobs:
           )
 
           cd "$scratch/baseline"
+          mark baseline-graph
           go mod graph > "$out/baseline.graph"
+          mark baseline-list
           go list -mod=readonly -m all > "$out/baseline.list"
-          cmp go.mod "$out/baseline.go.mod"
-          cmp go.sum "$out/baseline.go.sum"
+          compare_file baseline-mod "$out/baseline.go.mod" go.mod
+          compare_file baseline-sum "$out/baseline.go.sum" go.sum
+          mark baseline-requirements
           go mod edit -json > "$out/baseline.requirements.json"
 
           cd "$scratch/candidate"
+          mark candidate-tidy
           go mod tidy
           cp go.mod "$out/candidate.go.mod"
           cp go.sum "$out/candidate.go.sum"
+          mark candidate-tidy-clean
           go mod tidy -diff
-          cmp go.mod "$out/candidate.go.mod"
-          cmp go.sum "$out/candidate.go.sum"
+          compare_file post-tidy-mod "$out/candidate.go.mod" go.mod
+          compare_file post-tidy-sum "$out/candidate.go.sum" go.sum
+          mark candidate-graph
           go mod graph > "$out/candidate.graph"
+          mark candidate-list
           go list -mod=readonly -m all > "$out/candidate.list"
+          mark candidate-packages
           go list -mod=readonly -deps ./... > "$out/candidate.packages"
           test -s "$out/candidate.packages"
+          mark candidate-mod-verify
           go mod verify
-          cmp go.mod "$out/candidate.go.mod"
-          cmp go.sum "$out/candidate.go.sum"
+          compare_file post-verify-mod "$out/candidate.go.mod" go.mod
+          compare_file post-verify-sum "$out/candidate.go.sum" go.sum
+          mark candidate-requirements
           go mod edit -json > "$out/candidate.requirements.json"
-          jq -e --slurpfile base "$out/baseline.requirements.json" '
+          mark direct-requirements-contract
+          if ! jq -e --slurpfile base "$out/baseline.requirements.json" '
             .Module == $base[0].Module and .Go == "1.27.2" and
             .Toolchain == $base[0].Toolchain and .Replace == $base[0].Replace and
             .Exclude == $base[0].Exclude and .Retract == $base[0].Retract and
@@ -119,14 +191,25 @@ jobs:
               ([{Path:"github.com/GoCodeAlone/workflow",Version:"v0.96.1"},
                 {Path:"github.com/GoCodeAlone/workflow-plugin-compute-core",Version:"v0.12.1"},
                 {Path:"github.com/ProtonMail/go-crypto",Version:"v1.4.1"}] | sort_by(.Path))
-          ' "$out/candidate.requirements.json" >/dev/null
+          ' "$out/candidate.requirements.json" >/dev/null; then
+            printf '::error::qualification refused stage=direct-requirements-contract\n' >&2
+            printf 'expected direct: Workflow v0.96.1, Core v0.12.1, ProtonMail go-crypto v1.4.1, Go 1.27.2; other module controls equal baseline\n' >&2
+            printf 'baseline requirements: ' >&2
+            summary "$out/baseline.requirements.json" >&2 || true
+            printf 'candidate requirements: ' >&2
+            summary "$out/candidate.requirements.json" >&2 || true
+            exit 1
+          fi
+          mark selected-build-list
           grep -Fx 'github.com/GoCodeAlone/workflow v0.96.1' "$out/candidate.list"
           grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1' "$out/candidate.list"
           grep -Fx 'github.com/ProtonMail/go-crypto v1.4.1' "$out/candidate.list"
+          mark independent-selected-checksums
           grep -Fx 'github.com/GoCodeAlone/workflow v0.96.1 h1:4yT9l42WLRBrYDzd0ptyNlbo3yEMLhptTB+riRi+iAU=' go.sum
           grep -Fx 'github.com/GoCodeAlone/workflow v0.96.1/go.mod h1:64xyB9FoBZ1BfSE0YPRFsdrp0WImcLBCYyNhGZrAnnY=' go.sum
           grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1 h1:0QKc4+QkMigpVOsCLNtA2qsCalVTNNR7qBlhT8JtxPg=' go.sum
           grep -Fx 'github.com/GoCodeAlone/workflow-plugin-compute-core v0.12.1/go.mod h1:85N+8QZUF3qHl3NibVPUEuDJmCdUaj5yOXMmv/aQZU4=' go.sum
+          mark workflow-origin
           go mod download -json github.com/GoCodeAlone/workflow@v0.96.1 |
             jq -e '{Path, Version, Sum, GoModSum, Origin} |
               select(.Path == "github.com/GoCodeAlone/workflow" and .Version == "v0.96.1" and
@@ -134,6 +217,7 @@ jobs:
                 .GoModSum == "h1:64xyB9FoBZ1BfSE0YPRFsdrp0WImcLBCYyNhGZrAnnY=" and
                 .Origin.VCS == "git" and .Origin.URL == "https://github.com/GoCodeAlone/workflow" and
                 .Origin.Ref == "refs/tags/v0.96.1" and .Origin.Hash == "e3ee774a48eeb23507403c817ca42f8d9283007c")' > "$out/workflow-origin.json"
+          mark core-origin
           go mod download -json github.com/GoCodeAlone/workflow-plugin-compute-core@v0.12.1 |
             jq -e '{Path, Version, Sum, GoModSum, Origin} |
               select(.Path == "github.com/GoCodeAlone/workflow-plugin-compute-core" and .Version == "v0.12.1" and
@@ -141,12 +225,13 @@ jobs:
                 .GoModSum == "h1:85N+8QZUF3qHl3NibVPUEuDJmCdUaj5yOXMmv/aQZU4=" and
                 .Origin.VCS == "git" and .Origin.URL == "https://github.com/GoCodeAlone/workflow-plugin-compute-core" and
                 .Origin.Ref == "refs/tags/v0.12.1" and .Origin.Hash == "ec6688c79268fa9f7a4c8354cd437c3b8e5d1f0f")' > "$out/core-origin.json"
-          cmp go.mod "$out/candidate.go.mod"
-          cmp go.sum "$out/candidate.go.sum"
+          compare_file post-origin-mod "$out/candidate.go.mod" go.mod
+          compare_file post-origin-sum "$out/candidate.go.sum" go.sum
           test "$(git hash-object plugin.json)" = 46df614d309d6a3bad7d0dd2b9c35e8a711e8dea
           test "$(git hash-object managed-runtime-bundles.json)" = b14132195f2446b003beb8f2103a1978eaa9a44a
-          cmp "$scratch/baseline/plugin.json" plugin.json
-          cmp "$scratch/baseline/managed-runtime-bundles.json" managed-runtime-bundles.json
+          compare_file unchanged-plugin-manifest "$scratch/baseline/plugin.json" plugin.json
+          compare_file unchanged-managed-bundle "$scratch/baseline/managed-runtime-bundles.json" managed-runtime-bundles.json
+          mark final-artifact-receipt
           cd "$out"
           for f in go.mod go.sum; do
             rc=0
