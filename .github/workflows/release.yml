@@ -15,9 +15,14 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: GoCodeAlone/setup-wfctl@544467d2d1f47cf0b4a59fd98b52fe8fd2750572 # v1.1.4
+          cache: false
+      - uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
         with:
-          version: v0.88.3
+          version: v0.96.1
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          expected-sha256: dc7731cde3aeceea91fcf3fb825ee13a31e3a518ae5d3f00d8ab956ee67db1a1 # Linux amd64
+          use-cache: 'false'
+          skip-update: true
       - name: Validate plugin contract for publish
         run: wfctl plugin validate-contract --for-publish --tag "${{ github.ref_name }}" .
       - uses: goreleaser/goreleaser-action@v7
