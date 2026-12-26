@@ -19,6 +19,15 @@ from `plugin.json` through `runtimeAdaptersRef`.
 Managed runtime bundle metadata is published in `managed-runtime-bundles.json`
 and referenced from `plugin.json` through `managedRuntimeBundlesRef`.
 
+The bundle CVE policy is recorded in `managed-runtime-cve-policy.json`, whose
+SHA-256 is pinned in the catalog and verified during release packaging. The
+reviewed v2.4.4 release rotates the stable signing key to the upstream
+maintainer fingerprint `C020EA876CE4E06C7AB95AEF49524C6F9F638F1A` and raises
+the minimum to v2.4.4. This does not revoke the old signer. Re-review before
+2027-03-23 or sooner on a relevant advisory or revocation. Existing installed
+workers require a separately verified compatible runtime package; publishing
+metadata alone does not upgrade them.
+
 ## Runtime Backend Probes
 
 The `container` package can probe Docker-compatible runtimes through
@@ -35,7 +44,7 @@ not advertise executor providers or executor refs.
 The `ManagedContainerdRuntimeProbes` helper builds target-aware probes from the
 managed runtime bundle catalog and an explicit agent-managed install root. The
 initial managed bundle target is Linux amd64 and is pinned to
-`containerd/nerdctl` `v2.3.1` `nerdctl-full-2.3.1-linux-amd64.tar.gz`. Agents
+`containerd/nerdctl` `v2.4.4` `nerdctl-full-2.4.4-linux-amd64.tar.gz`. Agents
 must only advertise this backend after the bundle descriptor validates for the
 current OS/architecture, the pinned runtime has been downloaded and extracted
 into the agent-managed install root, the helper resolves an absolute
@@ -147,3 +156,79 @@ workflow-plugin-compute-container managed-runtime doctor \
   --target-os linux \
   --target-arch amd64
 ```
+
+### Managed bundle qualification (Linux/amd64)
+
+The opt-in `TestManagedContainerdRuntimeRealQualification` is distinct from the
+ordinary installed-backend smoke test. Run it only on a disposable Linux/amd64
+VM with sufficient temporary storage and memory, elevated runtime privileges,
+and a previously reviewed, offline OCI image archive. The archive must contain
+the purpose-built `/usr/local/bin/wfcompute-sandbox-probe` that actually
+exercises and reports the required conformance observations, including the
+expected managed runtime scope; do not substitute the raw distroless base,
+an arbitrary image, or a program that merely prints the expected JSON. Supply
+the independently reviewed archive SHA-256 and exact image config ID (both
+`sha256:<lowercase hex>`). Record their provenance and expected managed scope
+in the qualification receipt.
+
+From the repository root in that disposable environment:
+
+```sh
+WFCOMPUTE_MANAGED_RUNTIME_REAL=1 \
+WFCOMPUTE_QUALIFICATION_DISPOSABLE=1 \
+WFCOMPUTE_MANAGED_RUNTIME_PROBE_ARCHIVE=/absolute/path/to/reviewed-probe.oci.tar \
+WFCOMPUTE_MANAGED_RUNTIME_PROBE_ARCHIVE_SHA256='sha256:REPLACE_WITH_REVIEWED_ARCHIVE_DIGEST' \
+WFCOMPUTE_MANAGED_RUNTIME_PROBE_IMAGE_ID='sha256:REPLACE_WITH_REVIEWED_IMAGE_CONFIG_ID' \
+GOWORK=off go test ./container -run '^TestManagedContainerdRuntimeRealQualification$' -count=1 -v -timeout=25m
+```
+
+Replace the illustrative digest placeholders with exact independently verified
+values before running. The test downloads/verifies the reviewed upstream bundle,
+installs and reinstalls it into an owned directory, starts only the bundled
+containerd on its own socket, verifies actual nerdctl version, imports only the
+reviewed image, requires a supported managed probe report and complete evidence,
+checks namespace/task cleanup, stops the owned daemon, then verifies scoped
+uninstall. The test never uses a system Docker daemon or runs a global prune.
+The normal same-repository PR/main CI job opts in only on a disposable GitHub
+hosted Ubuntu amd64 VM. It builds the reviewed Go fixture from the source under
+`container/testdata`, constructs its offline OCI image twice and compares the
+archive bytes, validates binary/archive/config identities, and requires exactly
+one non-skipped successful qualification test receipt. It never runs on a
+private runner or fork PR, fetches no private data, does not use a system Docker
+daemon, and does not change any live Compute agent. The fixture verifies actual
+workspace, loopback-only network, env, root-read-only, effective capabilities,
+and NoNewPrivs. It waits on a fresh nonce-bound scope receipt only after the
+host harness independently observes the exact live container and task in the
+managed daemon namespace. Cleanup requires observed task/shim pidfd exit, complete isolated namespace
+census, bounded daemon exit, no mounts under its owned root, and no workspace
+residue. An uncertain cleanup retains the owned root for disposable VM teardown;
+no global cleanup or unbounded post-kill wait is performed. This is a rootful **shared-kernel sandboxed-execution lifecycle** test;
+it neither qualifies container image builds nor establishes rootless/user-
+namespace isolation. The test-only report overrides those default classifications
+rather than claiming stronger assurance from unsupported observations. Native
+qualification on a supported VM is mandatory; a skipped test is not evidence.
+
+**Separate rootless/user-namespace acceptance design.** On a disposable
+Linux/amd64 VM, pre-provision a dedicated unprivileged test account (nonzero
+host UID, known subordinate UID/GID mappings and delegated cgroup v2).
+Run the exact reviewed bundled rootless runtime under that account, with its
+own daemon socket, root/state/data, namespace and pinned probe. Do not sudo,
+switch to a host daemon, relax seccomp/capability restrictions, or silently fall
+back to rootful execution if the environment cannot support it. A failed
+precondition is a blocked qualification. Extend the reviewed probe to hold a
+bounded child process and record `/proc/self/uid_map`, `gid_map`,
+effective UID/GID, `NoNewPrivs`, `CapEff` and its user namespace ID.
+Independently resolve the exact owned task PID through the scoped containerd
+API, verify its host-side `/proc/<pid>/uid_map`, `gid_map` and user namespace
+inode while it is alive, and compare the maps and namespace to the host's
+initial user namespace. No mapped outside UID/GID range may include zero;
+reject identity/full-range maps or an initial host user namespace. Require
+zero effective capabilities and `NoNewPrivs: 1`. Independently verify actual
+cgroup CPU/memory/PID bounds, read-only root, declared workspace access, absence
+of any host service/socket mounts, network-none behavior, and denial of a
+synthetic root-only host sentinel. Correlate actual task PID, namespace,
+artifact digest, result, and exact cleanup before accepting. This tests
+workload-to-host isolation on that exact backend; it does not establish
+confidentiality against a malicious host administrator, who may inspect or
+modify workloads. Do not advertise the latter without separate hardware-backed
+trust and attestation evidence.

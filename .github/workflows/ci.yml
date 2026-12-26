@@ -32,3 +32,59 @@ jobs:
           version: v0.88.3
       - name: Validate plugin contract
         run: wfctl plugin validate-contract .
+
+  managed-runtime-linux-amd64:
+    # A disposable public GitHub-hosted VM only. Never execute fork-provided
+    # code with elevated permissions, use private runners, or install a host agent.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Qualify exact managed bundle on isolated Linux amd64
+        shell: bash
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOFLAGS: "-mod=readonly"
+        run: |
+          set -euo pipefail
+          bash .github/scripts/test-managed-qualification-receipt.sh
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -sm)" = "Linux x86_64"
+          sudo -n true
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+          [[ "$free_kib" =~ ^[0-9]+$ ]]
+          (( 10#$free_kib >= 8 * 1024 * 1024 ))
+          owned=$(mktemp -d "$RUNNER_TEMP/managed-qualification.XXXXXXXX")
+          trap 'rm -rf -- "$owned"' EXIT
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$owned/probe" ./container/testdata/managed-qualification-probe
+          go run ./container/testdata/managed-qualification-archive "$owned/probe" "$owned/probe.oci.tar" > "$owned/fixture.json"
+          go run ./container/testdata/managed-qualification-archive "$owned/probe" "$owned/probe.repeat.tar" > "$owned/repeat.json"
+          cmp "$owned/probe.oci.tar" "$owned/probe.repeat.tar"
+          cmp "$owned/fixture.json" "$owned/repeat.json"
+          archive_sha=$(jq -er '.archive_sha256 | select(test("^sha256:[0-9a-f]{64}$"))' "$owned/fixture.json")
+          image_id=$(jq -er '.image_id | select(test("^sha256:[0-9a-f]{64}$"))' "$owned/fixture.json")
+          binary_sha=$(jq -er '.binary_sha256 | select(test("^sha256:[0-9a-f]{64}$"))' "$owned/fixture.json")
+          printf '%s  %s\n' "${archive_sha#sha256:}" "$owned/probe.oci.tar" | sha256sum -c -
+          printf '%s  %s\n' "${binary_sha#sha256:}" "$owned/probe" | sha256sum -c -
+          cat "$owned/fixture.json"
+          go test -c -o "$owned/container.test" ./container
+          cd container
+          go tool test2json -t -p github.com/GoCodeAlone/workflow-plugin-compute-container/container \
+            sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C LC_ALL=C \
+              WFCOMPUTE_MANAGED_RUNTIME_REAL=1 WFCOMPUTE_QUALIFICATION_DISPOSABLE=1 \
+              WFCOMPUTE_MANAGED_RUNTIME_PROBE_ARCHIVE="$owned/probe.oci.tar" \
+              WFCOMPUTE_MANAGED_RUNTIME_PROBE_ARCHIVE_SHA256="$archive_sha" \
+              WFCOMPUTE_MANAGED_RUNTIME_PROBE_IMAGE_ID="$image_id" \
+              "$owned/container.test" -test.v=test2json -test.run '^TestManagedContainerdRuntimeRealQualification$' -test.count=1 -test.timeout=25m \
+            | tee "$owned/events.jsonl"
+          jq -se -f ../.github/scripts/verify-managed-qualification-receipt.jq "$owned/events.jsonl"

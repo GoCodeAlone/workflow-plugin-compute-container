@@ -1,45 +1,45 @@
 {
-  "release_tag": "v2.3.1",
-  "source_base_url": "https://github.com/containerd/nerdctl/releases/download/v2.3.1",
-  "generated_at": "2026-06-11T00:00:00Z",
-  "minimum_version": "v2.3.1",
-  "stable_signing_key": "E14F08B8908ED6E8",
+  "release_tag": "v2.4.4",
+  "source_base_url": "https://github.com/containerd/nerdctl/releases/download/v2.4.4",
+  "generated_at": "2026-12-23T00:00:00Z",
+  "minimum_version": "v2.4.4",
+  "stable_signing_key": "49524C6F9F638F1A",
   "bundles": [
     {
       "protocol_version": "compute.v1alpha1",
       "bundle_id": "managed-containerd-linux-amd64",
       "family": "containerd",
       "tool": "nerdctl",
-      "version": "v2.3.1",
+      "version": "v2.4.4",
       "os": "linux",
       "arch": "amd64",
-      "artifact_name": "nerdctl-full-2.3.1-linux-amd64.tar.gz",
-      "artifact_digest": "sha256:7a0d8efcf55b10b57d831541266adb9c6ec3d55b44ec041c95f6eb994d1faab9",
+      "artifact_name": "nerdctl-full-2.4.4-linux-amd64.tar.gz",
+      "artifact_digest": "sha256:736d77feb4f615641dfcc0f4d2a3c6a7aa015012e392a0771f18d1e68cf63772",
       "checksum_name": "SHA256SUMS",
-      "checksum_digest": "sha256:8a0586ff11d4d5a5d19d59494a10af8c6d41dd95ca72ff347f62d5288bc5131a",
+      "checksum_digest": "sha256:0f55a09af621768c68834e1fd89ff5df663a86216de5472fdbd023fab4b512b4",
       "signature_name": "SHA256SUMS.asc",
-      "signature_digest": "sha256:f87400e0923e22eab251328bd210bb9e8d3bba2b58dbbb84699622474344d68c",
+      "signature_digest": "sha256:a8ed082d7516164265e02f6b5e8f84a3207a655d151696ec05046a32bcf0c41c",
       "signature_issuer": "containerd/nerdctl release",
-      "signature_key_id": "E14F08B8908ED6E8",
-      "trust_root_digest": "sha256:812ecad48a498fe3fbda46805da3fb2e98328531e3aac3e171a63c9daa1d9206",
+      "signature_key_id": "49524C6F9F638F1A",
+      "trust_root_digest": "sha256:74d7c5d29b78a5967b0da91a2e9330b8a805fd1ea2c8a375dfae634ff85a6da0",
       "signature_subject": {
-        "artifact_digest": "sha256:7a0d8efcf55b10b57d831541266adb9c6ec3d55b44ec041c95f6eb994d1faab9",
+        "artifact_digest": "sha256:736d77feb4f615641dfcc0f4d2a3c6a7aa015012e392a0771f18d1e68cf63772",
         "runtime_family": "containerd",
         "os": "linux",
         "arch": "amd64",
-        "version": "v2.3.1",
+        "version": "v2.4.4",
         "channel": "stable",
         "conformance_profile": "distroless-static-v1",
         "scoped_store_policy_digest": "sha256:311ab6244d878cf7280a5927f5af6063337ec262e35fd7c84c6579d07591337e"
       },
-      "valid_until": "2026-12-31T00:00:00Z",
+      "valid_until": "2027-03-23T00:00:00Z",
       "update_policy": {
         "channel": "stable",
-        "min_supported_version": "v2.3.1"
+        "min_supported_version": "v2.4.4"
       },
       "cve_policy": {
-        "policy_digest": "sha256:5bc9d3baf40fe716e68bfc469c53040351288caaaa048650aeadd6320ca6d7c1",
-        "updated_by_version": "v2.3.1"
+        "policy_digest": "sha256:fef116e3e150b5dfbc6bcb5563b94c354a7aaa2f7290483caf03d9ecad899f14",
+        "updated_by_version": "v2.4.4"
       },
       "scoped_store": {
         "required": true,
@@ -61,11 +61,11 @@
   ],
   "trust_roots": [
     {
-      "key_id": "E14F08B8908ED6E8",
-      "name": "ChengyuZhu6.gpg",
-      "url": "https://github.com/ChengyuZhu6.gpg",
-      "digest": "sha256:812ecad48a498fe3fbda46805da3fb2e98328531e3aac3e171a63c9daa1d9206",
-      "issuer": "Chengyu Zhu <hudson@cyzhu.com>"
+      "key_id": "49524C6F9F638F1A",
+      "name": "AkihiroSuda.gpg",
+      "url": "https://github.com/AkihiroSuda.gpg",
+      "digest": "sha256:74d7c5d29b78a5967b0da91a2e9330b8a805fd1ea2c8a375dfae634ff85a6da0",
+      "issuer": "Akihiro Suda <akihiro.suda.cz@hco.ntt.co.jp>"
     }
   ]
 }
