@@ -25,28 +25,35 @@ func newSandboxOwner() (string, error) {
 // Inspect only two fields, require exact attempt ownership, and remove by full
 // immutable ID. Failed/absent/ambiguous inspection never authorizes deletion.
 func removeOwnedSandbox(ctx context.Context, runner DockerCommandRunner, tool string, scope ContainerRuntimeScope, name, owner string) error {
+	_, err := removeOwnedSandboxWithDisposition(ctx, runner, tool, scope, name, owner)
+	return err
+}
+
+// The disposition describes only the inspection/removal command observations;
+// even an exit-zero removal does not prove absence or all descendants reaped.
+func removeOwnedSandboxWithDisposition(ctx context.Context, runner DockerCommandRunner, tool string, scope ContainerRuntimeScope, name, owner string) (RuntimeProbeCleanup, error) {
 	if name == "" || owner == "" {
-		return errors.New("sandbox cleanup ownership unresolved")
+		return "ownership-unresolved", errors.New("sandbox cleanup ownership unresolved")
 	}
 	validated, err := validateRuntimeScope(filepath.Base(tool), scope)
 	if err != nil {
-		return errors.New("sandbox cleanup scope unresolved")
+		return "ownership-unresolved", errors.New("sandbox cleanup scope unresolved")
 	}
 	format := `{"id":{{json .Id}},"owner":{{json (index .Config.Labels "` + sandboxOwnerLabel + `")}}}`
 	out, stderr, err := runner.CombinedOutput(ctx, nil, tool, appendRuntimeScopeArgs(validated, "inspect", "--type", "container", "--format", format, name)...)
 	out, _, err = boundRunnerOutput(out, stderr, err, 0)
 	if err != nil {
-		return errors.Join(errors.New("sandbox cleanup inspection unresolved"), controlProcessError(err, "sandbox cleanup inspection output unavailable"))
+		return "ownership-unresolved", errors.Join(errors.New("sandbox cleanup inspection unresolved"), controlProcessError(err, "sandbox cleanup inspection output unavailable"))
 	}
 	id, err := ownedSandboxID(out, owner)
 	if err != nil {
-		return err
+		return "ownership-unresolved", err
 	}
 	_, _, err = runner.CombinedOutput(ctx, nil, tool, appendRuntimeScopeArgs(validated, "rm", "-f", id)...)
 	if err != nil {
-		return errors.Join(errors.New("owned sandbox removal failed"), controlProcessError(err, "sandbox cleanup removal output unavailable"))
+		return "remove-command-failed", errors.Join(errors.New("owned sandbox removal failed"), controlProcessError(err, "sandbox cleanup removal output unavailable"))
 	}
-	return nil
+	return "remove-command-succeeded", nil
 }
 
 func ownedSandboxID(raw []byte, owner string) (string, error) {
