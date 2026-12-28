@@ -5,16 +5,20 @@ on:
       - 'v*'
 permissions:
   contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v6
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
-          go-version-file: go.mod
+          go-version: '1.27.5'
           cache: false
       - uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
         with:
@@ -25,10 +29,14 @@ jobs:
           skip-update: true
       - name: Validate plugin contract for publish
         run: wfctl plugin validate-contract --for-publish --tag "${{ github.ref_name }}" .
-      - uses: goreleaser/goreleaser-action@v7
+      - name: Verify release absence before draft build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/qualify-release-draft.sh --preflight
+      - uses: goreleaser/goreleaser-action@5daf1e915a5f0af01ddbcd89a43b8061ff4f1a89
         with:
           distribution: goreleaser
-          version: '~> v2'
+          version: '2.20.7'
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -53,8 +61,13 @@ jobs:
           test -f plugin.json
           jq -e --arg version "${GITHUB_REF_NAME#v}" '.name == "workflow-plugin-compute-container" and .version == $version' plugin.json >/dev/null
           wfctl plugin verify-capabilities --binary "$BIN" .
-      - name: Publish GitHub release
-        if: ${{ success() }}
+      - name: Check draft custody
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ github.ref_name }}" --draft=false --repo "${{ github.repository }}"
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/qualify-release-draft.sh --postdraft
+      - name: Persist draft custody receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: container-draft-receipt
+          path: ${{ runner.temp }}/container-draft-receipt-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+          if-no-files-found: error
