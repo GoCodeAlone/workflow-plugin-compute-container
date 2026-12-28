@@ -1,0 +1,334 @@
+name: Container source snapshot qualification (temporary, never merge)
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-release-snapshot-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  source-snapshot:
+    if: github.repository == 'GoCodeAlone/workflow-plugin-compute-container' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qualification/container-release-snapshot-20261228'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Verify exact qualification event
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$BASE" = b10fd1bd83f0c68864fe201909e777d7842dde82
+          test "$ATTEMPT" = 1
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -sm)" = "Linux x86_64"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: b10fd1bd83f0c68864fe201909e777d7842dde82
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.96.1
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          expected-sha256: dc7731cde3aeceea91fcf3fb825ee13a31e3a518ae5d3f00d8ab956ee67db1a1
+          use-cache: 'false'
+          skip-update: true
+          token: ''
+      - name: Exact source tidy and genuine snapshot only (no publication)
+        shell: bash
+        run: |
+          # Only this disposable public runner; no GitHub token, ambient
+          # credential helper, service invocation, upload, tag or mutation
+          # of the qualification PR. No persistent workflow adoption.
+          env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" LC_ALL=C bash -s <<'QUALIFY'
+          set -euo pipefail
+          umask 077
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
+          test "$(git rev-parse HEAD)" = b10fd1bd83f0c68864fe201909e777d7842dde82
+          test "$(git rev-parse HEAD^{tree})" = b11c1f57f4d30a7246e575913acbd2a8e1a784a5
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test ! -e dist && test ! -L dist
+          test ! -e .release && test ! -L .release
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          [[ "$free_kib" =~ ^[0-9]+$ ]]
+          (( 10#$free_kib >= 8*1024*1024 ))
+          scratch=$(mktemp -d "$RUNNER_TEMP/container-source-snapshot.XXXXXXXX")
+          # Scratch is invocation-owned on the disposable VM; do not prune
+          # unrelated caches or remove read-only module trees in this job.
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config"
+          export GOCACHE="$scratch/build" GOMODCACHE="$scratch/mod" GOTMPDIR="$scratch/tmp"
+          mkdir -p "$XDG_CONFIG_HOME" "$GOTMPDIR"
+          export GOAUTH=off GOENV=off GOWORK=off GOTOOLCHAIN=local
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOVCS='*:off'
+          unset TEST_TELEMETRY_DIR GO_TELEMETRY_CHILD GO_TELEMETRY_CHILD_UPLOAD
+          go telemetry off
+          test "$(go env GOTELEMETRY GOTELEMETRYDIR GOTOOLCHAIN)" = "off"$'\n'"$XDG_CONFIG_HOME/go/telemetry"$'\n'"local"
+          test "$(go env GOVERSION)" = go1.27.5
+          rc=0
+          git config --local --name-only --get-regexp '^http\..*\.extraheader$' >"$scratch/local-auth-keys" 2>/dev/null || rc=$?
+          test "$rc" = 1 && test ! -s "$scratch/local-auth-keys"
+          # Check exact tracked bytes, then actual tidy diff and module verification.
+          test "$(git hash-object --no-filters go.mod)" = fd7edea0c4b362513a0cc64362fde483e238df7d
+          test "$(git hash-object --no-filters go.sum)" = 74512435ec88f668dfa7cd2ad502de84f588cb66
+          timeout --kill-after=10s 8m go mod tidy -diff
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          test -z "$(git status --porcelain --untracked-files=all)"
+          tags_before=$(git for-each-ref --format='%(refname) %(objectname)' refs/tags | sha256sum)
+          wfctl="$RUNNER_TEMP/wfctl-bin/wfctl"
+          test -f "$wfctl" && test ! -L "$wfctl" && test -x "$wfctl"
+          printf '%s  %s\n' dc7731cde3aeceea91fcf3fb825ee13a31e3a518ae5d3f00d8ab956ee67db1a1 "$wfctl" | sha256sum -c -
+          "$wfctl" plugin validate-contract .
+          cp plugin.json "$scratch/plugin.before.json"
+          # Official immutable GoReleaser 2.20.7 asset and checksums, pinned
+          # independently; the production action can skip checksum download
+          # failure, so this observation does not qualify that action path.
+          url=https://github.com/goreleaser/goreleaser/releases/download/v2.20.7
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 120 --max-filesize 5271 "$url/checksums.txt" -o "$scratch/checksums.txt"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 120 --max-filesize 29440235 "$url/goreleaser_Linux_x86_64.tar.gz" -o "$scratch/goreleaser.tar.gz"
+          test "$(wc -c <"$scratch/checksums.txt")" = 5271
+          test "$(wc -c <"$scratch/goreleaser.tar.gz")" = 29440235
+          printf '%s  %s\n' 8eb18c440a5009e9c2c5961e1f227f482fe3e91e26e55665f2af6772beec40df "$scratch/checksums.txt" | sha256sum -c -
+          printf '%s  %s\n' 64e922d54505a8ac65e01b8d494833092c28310c49f4601a41a9d5bc7cda8553 "$scratch/goreleaser.tar.gz" | sha256sum -c -
+          grep -Fxq '64e922d54505a8ac65e01b8d494833092c28310c49f4601a41a9d5bc7cda8553  goreleaser_Linux_x86_64.tar.gz' "$scratch/checksums.txt"
+          tar -tzf "$scratch/goreleaser.tar.gz" >"$scratch/tool-members.txt"
+          test "$(grep -Fxc goreleaser "$scratch/tool-members.txt")" = 1
+          tar -xOzf "$scratch/goreleaser.tar.gz" goreleaser >"$scratch/goreleaser"
+          test -s "$scratch/goreleaser"
+          test "$(wc -c <"$scratch/goreleaser")" -le 134217728
+          chmod 700 "$scratch/goreleaser"
+          "$scratch/goreleaser" --version | tee "$scratch/version.log"
+          grep -Eq '(^|[[:space:]])v?2\.20\.7([[:space:]]|$)' "$scratch/version.log"
+          # Keep all six real targets and all checked-in hooks/metadata/ldflags;
+          # no numeric stamp, no alternative release config, no real tag.
+          "$scratch/goreleaser" check
+          "$scratch/goreleaser" release --snapshot --clean --skip=publish --parallelism=2 --timeout=15m
+          git diff --exit-code -- go.mod go.sum
+          test "$(git rev-parse HEAD)" = b10fd1bd83f0c68864fe201909e777d7842dde82
+          test "$(git for-each-ref --format='%(refname) %(objectname)' refs/tags | sha256sum)" = "$tags_before"
+          test "$(git diff --name-only)" = plugin.json
+          test "$(git status --porcelain --untracked-files=all)" = ' M plugin.json'
+          version=$(jq -er '.version | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+-SNAPSHOT-[0-9a-f]+$"))' plugin.json)
+          jq -e --slurpfile before "$scratch/plugin.before.json" 'del(.version)==($before[0]|del(.version))' plugin.json >/dev/null
+          # The pinned wfctl version uses numeric semver. A default snapshot
+          # must be refused; this is not native capability or release proof.
+          status=0
+          "$wfctl" plugin validate-contract . >"$scratch/snapshot-contract.log" 2>&1 || status=$?
+          test "$status" = 1
+          grep -Fq "manifest: invalid version \"$version\"" "$scratch/snapshot-contract.log"
+          grep -Fq '1 contract check(s) failed' "$scratch/snapshot-contract.log"
+          printf 'DEFAULT_SNAPSHOT_VERSION=%s WFCTL_BASIC_PRERELEASE_REFUSED_NOT_PUBLISH_QUALIFICATION\n' "$version"
+          cat >"$scratch/inspect.go" <<'GO'
+          package main
+          
+          import (
+          	"archive/tar"
+          	"compress/gzip"
+          	"crypto/sha256"
+          	"debug/buildinfo"
+          	"debug/elf"
+          	"encoding/hex"
+          	"encoding/json"
+          	"fmt"
+          	"io"
+          	"os"
+          	"path"
+          	"path/filepath"
+          	"strings"
+          )
+          
+          const plugin = "workflow-plugin-compute-container"
+          const maxMember = 128 << 20
+          
+          type artifact struct {
+          	Type, Name, Path, Goos, Goarch string
+          	Extra                          map[string]any
+          }
+          type evidence struct {
+          	size int64
+          	hash string
+          }
+          
+          func must(ok bool, msg string) {
+          	if !ok {
+          		panic(msg)
+          	}
+          }
+          func regular(name string, cap int64) *os.File {
+          	must(filepath.IsLocal(name) && filepath.Clean(name) == name, "noncanonical local path")
+          	for p := name; p != "."; p = filepath.Dir(p) {
+          		info, err := os.Lstat(p)
+          		must(err == nil && info.Mode()&os.ModeSymlink == 0, "unsafe source path")
+          		if p == name {
+          			must(info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= cap, "invalid file size/type")
+          		} else {
+          			must(info.IsDir(), "non-directory ancestor")
+          		}
+          	}
+          	f, err := os.Open(name)
+          	must(err == nil, "file open failed")
+          	return f
+          }
+          func digest(r io.Reader, cap int64) evidence {
+          	h := sha256.New()
+          	n, err := io.Copy(h, io.LimitReader(r, cap+1))
+          	must(err == nil && n > 0 && n <= cap, "member/read bound")
+          	return evidence{n, hex.EncodeToString(h.Sum(nil))}
+          }
+          
+          // On a genuine layout or byte mismatch, retain one bounded escaped logical
+          // observation before refusal. Never extract, map, or accept a surprising path.
+          func holdMember(target string, hdr *tar.Header, r io.Reader, hash string, budget int64, reason string) {
+          	if hash == "" {
+          		hash = "unavailable"
+          		if hdr.Typeflag == tar.TypeReg && hdr.Size >= 0 && hdr.Size <= budget && r != nil {
+          			h := sha256.New()
+          			n, err := io.Copy(h, io.LimitReader(r, hdr.Size+1))
+          			if err == nil && n == hdr.Size {
+          				hash = hex.EncodeToString(h.Sum(nil))
+          			}
+          		}
+          	}
+          	name := hdr.Name
+          	if len(name) > 160 {
+          		name = name[:160]
+          	}
+          	fmt.Printf("HOLD_ARCHIVE_MEMBER target=%s name=%q name_bytes=%d type=%d mode=%04o size=%d sha256=%s\n", target, name, len(hdr.Name), hdr.Typeflag, hdr.Mode, hdr.Size, hash)
+          	panic(reason)
+          }
+          func fileEvidence(name string, cap int64) evidence {
+          	f := regular(name, cap)
+          	defer f.Close()
+          	return digest(f, cap)
+          }
+          func read(name string, cap int64) []byte {
+          	f := regular(name, cap)
+          	defer f.Close()
+          	b, err := io.ReadAll(io.LimitReader(f, cap+1))
+          	must(err == nil && int64(len(b)) <= cap, "file read bound")
+          	return b
+          }
+          func main() {
+          	var artifacts []artifact
+          	must(json.Unmarshal(read("dist/artifacts.json", 1<<20), &artifacts) == nil && len(artifacts) <= 64, "artifact metadata invalid")
+          	archive, binary := map[string]artifact{}, map[string]artifact{}
+          	checksumCount := 0
+          	for _, a := range artifacts {
+          		k := a.Goos + "/" + a.Goarch
+          		switch a.Type {
+          		case "Archive":
+          			must(archive[k].Path == "", "duplicate archive target")
+          			archive[k] = a
+          		case "Binary":
+          			must(binary[k].Path == "" && a.Extra["ID"] == plugin, "duplicate/wrong binary target")
+          			binary[k] = a
+          		case "Checksum":
+          			checksumCount++
+          			must(a.Name == "checksums.txt" && a.Path == "dist/checksums.txt", "wrong checksum artifact")
+          		}
+          	}
+          	must(len(archive) == 6 && len(binary) == 6 && checksumCount == 1, "not exact six-target matrix")
+          	rows := map[string]string{}
+          	for _, line := range strings.Split(strings.TrimSuffix(string(read("dist/checksums.txt", 4096)), "\n"), "\n") {
+          		h, n, ok := strings.Cut(line, "  ")
+          		_, err := hex.DecodeString(h)
+          		must(ok && len(h) == 64 && err == nil && strings.ToLower(h) == h && rows[n] == "", "bad checksum row")
+          		rows[n] = h
+          	}
+          	must(len(rows) == 6, "checksum census")
+          	metadata := []string{"plugin.json", "plugin.contracts.json", "runtime-adapters.json", "managed-runtime-bundles.json", "LICENSE",
+          		".release/managed-runtime-bundles/SHA256SUMS", ".release/managed-runtime-bundles/SHA256SUMS.asc", ".release/managed-runtime-bundles/AkihiroSuda.gpg",
+          		".release/managed-runtime-bundles/managed-containerd-linux-amd64.source.json", ".release/managed-runtime-bundles/managed-containerd-linux-amd64.source.json.sha256",
+          		".release/managed-runtime-bundles/managed-runtime-bundles.json", ".release/managed-runtime-bundles/managed-runtime-cve-policy.json"}
+          	common := map[string]evidence{}
+          	for _, p := range metadata {
+          		common[p] = fileEvidence(p, 1<<20)
+          	}
+          	for _, goos := range []string{"darwin", "linux", "windows"} {
+          		for _, arch := range []string{"amd64", "arm64"} {
+          			k := goos + "/" + arch
+          			a, b := archive[k], binary[k]
+          			name := plugin + "-" + goos + "-" + arch + ".tar.gz"
+          			exe := plugin
+          			if goos == "windows" {
+          				exe += ".exe"
+          			}
+          			must(a.Name == name && a.Path == "dist/"+name, "unexpected archive identity")
+          			must(b.Name == exe && strings.HasPrefix(b.Path, "dist/") && filepath.Base(b.Path) == exe, "unexpected binary identity")
+          			ae := fileEvidence(a.Path, 256<<20)
+          			be := fileEvidence(b.Path, maxMember)
+          			must(rows[name] == ae.hash, "archive digest differs")
+          			want := map[string]evidence{exe: be}
+          			for n, e := range common {
+          				want[n] = e
+          			}
+          			f := regular(a.Path, 256<<20)
+          			z, err := gzip.NewReader(f)
+          			must(err == nil, "invalid gzip")
+          			tr := tar.NewReader(z)
+          			seen := map[string]bool{}
+          			total := int64(0)
+          			for {
+          				hdr, err := tr.Next()
+          				if err == io.EOF {
+          					break
+          				}
+          				must(err == nil, "invalid logical tar")
+          				n := hdr.Name
+          				e, ok := want[n]
+          				reason := ""
+          				switch {
+          				case !ok || seen[n] || path.Clean(n) != n || strings.HasPrefix(n, "/") || hdr.Typeflag != tar.TypeReg:
+          					reason = "unexpected/duplicate/nonregular tar member"
+          				case hdr.Size != e.size || hdr.Size > maxMember || hdr.Mode&06000 != 0:
+          					reason = "member size/mode"
+          				case n == exe && hdr.Mode&0111 == 0:
+          					reason = "nonexecutable binary"
+          				case hdr.Size > (256<<20)-total:
+          					reason = "expanded bound"
+          				}
+          				if reason != "" {
+          					holdMember(k, hdr, tr, "", min(int64(maxMember), (256<<20)-total), reason)
+          				}
+          				total += hdr.Size
+          				actual := digest(tr, maxMember)
+          				if actual != e {
+          					holdMember(k, hdr, nil, actual.hash, 0, "member bytes differ")
+          				}
+          				seen[n] = true
+          				if k == "linux/amd64" {
+          					fmt.Printf("NATIVE_MEMBER %s size=%d mode=%04o sha256=%s\n", n, actual.size, hdr.Mode, actual.hash)
+          				}
+          			}
+          			must(len(seen) == len(want), "missing expected tar member")
+          			must(z.Close() == nil && f.Close() == nil, "archive close failed")
+          			fmt.Printf("ARCHIVE %s size=%d sha256=%s binary_sha256=%s members=%d\n", name, ae.size, ae.hash, be.hash, len(seen))
+          			if k == "linux/amd64" {
+          				ef, err := elf.Open(b.Path)
+          				must(err == nil, "native binary not ELF")
+          				must(ef.Class == elf.ELFCLASS64 && ef.Machine == elf.EM_X86_64, "native architecture mismatch")
+          				must(ef.Close() == nil, "ELF close")
+          				bi, err := buildinfo.ReadFile(b.Path)
+          				must(err == nil && bi.GoVersion == "go1.27.5", "native build info/version mismatch")
+          				settings := map[string]string{}
+          				for _, s := range bi.Settings {
+          					settings[s.Key] = s.Value
+          				}
+          				must(settings["GOOS"] == "linux" && settings["GOARCH"] == "amd64" && settings["vcs.revision"] == "b10fd1bd83f0c68864fe201909e777d7842dde82", "native build source mismatch")
+          				fmt.Printf("NATIVE_STATIC_BUILDINFO_GO=%s vcs_revision=%s vcs_modified=%s\n", bi.GoVersion, settings["vcs.revision"], settings["vcs.modified"])
+          			}
+          		}
+          	}
+          }
+          GO
+          # Read created archive members only; never extract or launch plugin.
+          # Logical tar metadata/bytes are not physical framing qualification.
+          go run "$scratch/inspect.go"
+          git diff --exit-code -- go.mod go.sum
+          printf 'CONTAINER_EXACT_SOURCE_TIDY_SNAPSHOT_ARCHIVES_OBSERVED_NO_UPLOAD_NO_NATIVE_EXECUTION\n'
+          QUALIFY
