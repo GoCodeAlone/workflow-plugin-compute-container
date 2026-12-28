@@ -223,7 +223,84 @@ func ManagedRuntimeScopeName(parts ...string) string {
 	return "wfcompute-" + digest[7:23]
 }
 
+// RuntimeProbeDiagnostic describes local probe evidence independently of the
+// capability report. It is not a scheduling or cleanup authorization.
+type RuntimeProbeStage string
+type RuntimeProbeReason string
+type RuntimeProbeOutcome string
+type RuntimeProbeCapture string
+type RuntimeProbeCleanup string
+type RuntimeProbeWorkspaceCleanup string
+
+type RuntimeProbeDiagnostic struct {
+	Stage            RuntimeProbeStage            `json:"stage"`
+	Reason           RuntimeProbeReason           `json:"reason"`
+	Outcome          RuntimeProbeOutcome          `json:"outcome"`
+	Capture          RuntimeProbeCapture          `json:"capture"`
+	ContainerCleanup RuntimeProbeCleanup          `json:"container_cleanup"`
+	WorkspaceCleanup RuntimeProbeWorkspaceCleanup `json:"workspace_cleanup"`
+}
+
+// RuntimeProbeReason and RuntimeProbeOutcome describe the primary operation,
+// never infer the container cleanup result from that operation. Returned
+// capture means the runner returned its streams; it is not an independent EOF
+// proof for arbitrary custom runners.
+func classifyProbeCommand(err error) (RuntimeProbeReason, RuntimeProbeOutcome, RuntimeProbeCapture) {
+	if err == nil {
+		return "none", "succeeded", "returned"
+	}
+	capture := RuntimeProbeCapture("unconfirmed")
+	var metadata OutputCaptureMetadataProvider
+	if errors.As(err, &metadata) {
+		if metadata.CaptureMetadata().Complete {
+			capture = "returned"
+			var limit *OutputLimitError
+			if errors.As(err, &limit) {
+				capture = "limit-exceeded"
+			}
+		} else {
+			capture = "incomplete"
+		}
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled", "unknown", capture
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline", "unknown", capture
+	case capture == "incomplete":
+		return "capture-incomplete", "unknown", capture
+	case capture == "limit-exceeded":
+		return "capture-limit", "unknown", capture
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return "exit", "failed", "returned"
+	}
+	return "command-error", "unknown", capture
+}
+
+// observeProbeCommand linearizes cancellation at one observation after output
+// bounding. Later cancellation cannot inconsistently change cleanup admission
+// for this command while leaving its primary diagnostic successful.
+func observeProbeCommand(ctx context.Context, commandErr error) (RuntimeProbeReason, RuntimeProbeOutcome, RuntimeProbeCapture, error) {
+	reason, outcome, capture := classifyProbeCommand(commandErr)
+	observed := ctx.Err()
+	if observed != nil {
+		reason, outcome, _ = classifyProbeCommand(observed)
+	}
+	return reason, outcome, capture, observed
+}
+
 func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendReport {
+	report, _ := p.ProbeWithDiagnostic(ctx)
+	return report
+}
+
+// ProbeWithDiagnostic executes the same probe once and returns a typed local
+// diagnostic, including non-authoritative cleanup observations. It neither
+// retries nor changes the wire capability report.
+func (p RuntimeBackendProbe) ProbeWithDiagnostic(ctx context.Context) (report core.RuntimeBackendReport, diagnostic RuntimeProbeDiagnostic) {
+	diagnostic = RuntimeProbeDiagnostic{Stage: "bundle", Reason: "none", Outcome: "failed", Capture: "not-run", ContainerCleanup: "not-attempted", WorkspaceCleanup: "not-attempted"}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	opts := p.Options.withDefaults()
@@ -231,7 +308,7 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 	if runner == nil {
 		runner = ExecRuntimeCommandRunner{}
 	}
-	report := core.RuntimeBackendReport{
+	report = core.RuntimeBackendReport{
 		ProtocolVersion:     core.Version,
 		BackendID:           opts.BackendID,
 		Family:              opts.Family,
@@ -247,17 +324,20 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 	}
 	if opts.InstallBurden == core.RuntimeInstallBundled {
 		if opts.ManagedBundle == nil {
+			diagnostic.Reason = "unavailable"
 			report.Reason = "managed runtime bundle is unavailable"
-			return report
+			return report, diagnostic
 		}
 		if !filepath.IsAbs(opts.Command) {
+			diagnostic.Reason = "unavailable"
 			report.Reason = "managed runtime executable is unavailable"
-			return report
+			return report, diagnostic
 		}
 		if err := opts.ManagedBundle.ValidateAt(opts.GeneratedAt); err != nil {
 			report.Status = core.RuntimeBackendDegraded
+			diagnostic.Reason = "invalid-bundle"
 			report.Reason = redactRuntimeProbeDetail(fmt.Sprintf("managed runtime bundle validation failed: %v", err))
-			return report
+			return report, diagnostic
 		}
 		report.Bundle = opts.ManagedBundle
 		report.Version = opts.ManagedBundle.Version
@@ -274,38 +354,52 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 			report.Arch = opts.ManagedBundle.Arch
 		}
 	}
+	diagnostic.Stage = "lookup"
 	if _, err := runner.LookPath(opts.Command); err != nil {
+		diagnostic.Reason = "unavailable"
 		report.Reason = "runtime executable is unavailable"
-		return report
+		return report, diagnostic
 	}
+	diagnostic.Stage = "version"
 	versionResult, err := runner.Run(ctx, opts.Command, opts.VersionArgs...)
 	versionResult.Stdout, versionResult.Stderr, err = boundRunnerOutput(versionResult.Stdout, versionResult.Stderr, err, 0)
+	diagnostic.Reason, diagnostic.Outcome, diagnostic.Capture = classifyProbeCommand(err)
 	if err != nil {
 		report.Status = core.RuntimeBackendDegraded
 		report.Reason = redactRuntimeProbeDetail(fmt.Sprintf("runtime version probe failed: %v", err))
-		return report
+		return report, diagnostic
 	}
 	if report.Version == "" {
 		report.Version = sanitizeRuntimeVersion(string(versionResult.Stdout))
 	}
+	diagnostic.Stage, diagnostic.Outcome = "workspace", "failed"
 	workspace, cleanup, err := runtimeBackendConformanceWorkspace(opts)
 	if err != nil {
 		report.Status = core.RuntimeBackendDegraded
+		diagnostic.Reason = "workspace-error"
 		report.Reason = redactRuntimeProbeDetail(fmt.Sprintf("runtime conformance workspace failed: %v", err))
-		return report
+		return report, diagnostic
 	}
-	defer cleanup()
+	defer func() {
+		cleanup()
+		// Existing workspace cleanup callback intentionally does not expose
+		// its result. Do not report absence or restoration from invocation.
+		diagnostic.WorkspaceCleanup = "attempted-unverified"
+	}()
+	diagnostic.Stage = "ownership"
 	name, nameErr := newSandboxContainerName()
 	if nameErr != nil {
 		report.Status = core.RuntimeBackendDegraded
+		diagnostic.Reason = "ownership-unavailable"
 		report.Reason = "runtime probe ownership unavailable"
-		return report
+		return report, diagnostic
 	}
 	owner, ownerErr := newSandboxOwner()
 	if ownerErr != nil {
 		report.Status = core.RuntimeBackendDegraded
+		diagnostic.Reason = "ownership-unavailable"
 		report.Reason = "runtime probe ownership unavailable"
-		return report
+		return report, diagnostic
 	}
 	conformanceArgs := append([]string(nil), opts.RuntimeScopeArgs...)
 	conformanceArgs = append(conformanceArgs,
@@ -329,30 +423,39 @@ func (p RuntimeBackendProbe) Probe(ctx context.Context) core.RuntimeBackendRepor
 		opts.ConformanceImage,
 	)
 	conformanceArgs = append(conformanceArgs, opts.ConformanceCommand...)
+	diagnostic.Stage = "run"
 	conformanceResult, err := runner.Run(ctx, opts.Command, conformanceArgs...)
 	conformanceResult.Stdout, conformanceResult.Stderr, err = boundRunnerOutput(conformanceResult.Stdout, conformanceResult.Stderr, err, 0)
+	// Keep capture classification tied to the actual command result before
+	// adding context or cleanup errors, which are separate observations.
+	var observedCtxErr error
+	diagnostic.Reason, diagnostic.Outcome, diagnostic.Capture, observedCtxErr = observeProbeCommand(ctx, err)
 	failurePrefix := "runtime conformance probe failed"
-	if err != nil || ctx.Err() != nil {
+	if err != nil || observedCtxErr != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cleanupErr := removeOwnedSandbox(cleanupCtx, probeCleanupRunner{runner: runner}, opts.Command, ContainerRuntimeScope{Args: opts.RuntimeScopeArgs}, name, owner)
+		cleanupDisposition, cleanupErr := removeOwnedSandboxWithDisposition(cleanupCtx, probeCleanupRunner{runner: runner}, opts.Command, ContainerRuntimeScope{Args: opts.RuntimeScopeArgs}, name, owner)
+		diagnostic.ContainerCleanup = cleanupDisposition
 		cleanupCancel()
-		err = errors.Join(err, ctx.Err(), cleanupErr)
+		err = errors.Join(err, observedCtxErr, cleanupErr)
 	}
 	if err != nil {
 		report.Status = core.RuntimeBackendDegraded
 		report.Reason = redactRuntimeProbeDetail(runtimeProbeFailureDetail(failurePrefix, err, conformanceResult.Stderr))
-		return report
+		return report, diagnostic
 	}
+	diagnostic.Stage = "evidence"
 	evidence, err := runtimeBackendConformanceEvidence(conformanceResult.Stdout, report)
 	if err != nil {
 		report.Status = core.RuntimeBackendDegraded
+		diagnostic.Reason, diagnostic.Outcome = "invalid-evidence", "failed"
 		report.Reason = redactRuntimeProbeDetail(fmt.Sprintf("runtime conformance evidence incomplete: %v", err))
-		return report
+		return report, diagnostic
 	}
+	diagnostic.Stage, diagnostic.Reason, diagnostic.Outcome = "complete", "none", "succeeded"
 	report.Status = core.RuntimeBackendSupported
 	report.ExecutorProviders, report.Executors = executorClaimsForRuntimeProfiles(opts.RuntimeProfiles, report.Version)
 	report.Evidence = evidence
-	return report
+	return report, diagnostic
 }
 
 func (opts RuntimeBackendProbeOptions) withDefaults() RuntimeBackendProbeOptions {
