@@ -21,8 +21,9 @@ type payloadReleaseFrame struct {
 }
 
 const (
-	payloadReleasePrefix   = "wfcompute-payload-release-v1"
-	payloadReleaseDeadline = 5 * time.Second
+	payloadReleasePrefix    = "wfcompute-payload-release-v1"
+	payloadReleaseDeadline  = 5 * time.Second
+	payloadReleaseFrameSize = len(payloadReleasePrefix) + 3*(1+64) + 1
 )
 
 var (
@@ -48,6 +49,26 @@ func releaseFrameBytes(frame payloadReleaseFrame) ([]byte, error) {
 	}
 	return []byte(payloadReleasePrefix + " " + frame.Nonce + " " + frame.PlanDigest +
 		" " + frame.ObservationDigest + "\n"), nil
+}
+
+// decodePayloadReleaseFrame observes only canonical framing; it does not
+// authenticate the source of an observation digest. Re-encoding through the
+// existing serializer rejects any alternate delimiter or field spelling.
+func decodePayloadReleaseFrame(raw []byte) (payloadReleaseFrame, error) {
+	var zero payloadReleaseFrame
+	if len(raw) != payloadReleaseFrameSize || raw[len(raw)-1] != '\n' {
+		return zero, errPayloadReleaseRefused
+	}
+	parts := strings.Split(string(raw[:len(raw)-1]), " ")
+	if len(parts) != 4 || parts[0] != payloadReleasePrefix {
+		return zero, errPayloadReleaseRefused
+	}
+	frame := payloadReleaseFrame{Nonce: parts[1], PlanDigest: parts[2], ObservationDigest: parts[3]}
+	want, err := releaseFrameBytes(frame)
+	if err != nil || !bytes.Equal(want, raw) {
+		return zero, errPayloadReleaseRefused
+	}
+	return frame, nil
 }
 
 // Share exact frame and observed EOF checks with the fixed Linux child
