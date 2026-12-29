@@ -50,6 +50,17 @@ func releaseFrameBytes(frame payloadReleaseFrame) ([]byte, error) {
 		" " + frame.ObservationDigest + "\n"), nil
 }
 
+// Share exact frame and observed EOF checks with the fixed Linux child
+// receiver. The transport must independently observe EOF; a complete prefix
+// or a caller assertion is not an authorization or an EOF observation.
+func payloadReleaseFrameMatches(want, received []byte) bool {
+	return bytes.Equal(want, received)
+}
+
+func payloadReleaseFrameAcceptedAtEOF(want, received []byte, observedEOF bool) bool {
+	return observedEOF && payloadReleaseFrameMatches(want, received)
+}
+
 // ownedPayloadReleasePipe is an intentionally private, constructor-owned pipe
 // for protocol qualification. It accepts no externally supplied descriptor or
 // io.Reader. The future actual engine attachment must bind an equally owned
@@ -202,7 +213,7 @@ func (p *ownedPayloadReleasePipe) receiveAtBoundary(ctx context.Context, expecte
 		return errPayloadReleaseRefused
 	}
 	received := make([]byte, len(wire))
-	if _, err := io.ReadFull(p.reader, received); err != nil || !bytes.Equal(received, wire) {
+	if _, err := io.ReadFull(p.reader, received); err != nil || !payloadReleaseFrameMatches(wire, received) {
 		return errPayloadReleaseRefused
 	}
 	if !boundary.wait(ctx, deadline, cancelClosed) {
@@ -210,7 +221,7 @@ func (p *ownedPayloadReleasePipe) receiveAtBoundary(ctx context.Context, expecte
 	}
 	var extra [1]byte
 	n, err := p.reader.Read(extra[:])
-	if n != 0 || err != io.EOF || ctx.Err() != nil {
+	if !payloadReleaseFrameAcceptedAtEOF(wire, received, n == 0 && err == io.EOF) || ctx.Err() != nil {
 		return errPayloadReleaseRefused
 	}
 	return nil
