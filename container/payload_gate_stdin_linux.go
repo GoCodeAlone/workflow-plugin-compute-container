@@ -32,13 +32,14 @@ type fixedGateStdinIdentity struct{ dev, ino uint64 }
 var fixedGateStdinAcquired atomic.Bool
 
 type fixedGateStdinReceiver struct {
-	stdin        *os.File
-	identity     fixedGateStdinIdentity
-	flags        int
-	ctx          context.Context
-	deadline     time.Time
-	wire         []byte
-	used, closed atomic.Bool
+	stdin               *os.File
+	identity            fixedGateStdinIdentity
+	flags               int
+	ctx                 context.Context
+	deadline            time.Time
+	wire                []byte
+	lateNonce, latePlan string
+	used, closed        atomic.Bool
 }
 
 func fixedGateStdinFacts() (fixedGateStdinIdentity, int, error) {
@@ -54,15 +55,32 @@ func fixedGateStdinFacts() (fixedGateStdinIdentity, int, error) {
 }
 
 func acquireFixedGateStdin(ctx context.Context, role fixedGateStdinRole, expected fixedGateStdinIdentity, frame payloadReleaseFrame) (*fixedGateStdinReceiver, error) {
+	wire, err := releaseFrameBytes(frame)
+	if err != nil {
+		return nil, errFixedGateStdinIdentity
+	}
+	return acquireFixedGateStdinBound(ctx, role, expected, wire, "", "")
+}
+
+// A future protected caller must independently establish the trusted role and
+// exclusive attachment. This private late-bound mode knows only the nonce and
+// plan before READY; a syntactically valid observation digest is not authority.
+func acquireLateBoundFixedGateStdin(ctx context.Context, role fixedGateStdinRole, expected fixedGateStdinIdentity, nonce, plan string) (*fixedGateStdinReceiver, error) {
+	if !payloadReleaseHex(nonce) || !payloadReleaseHex(plan) {
+		return nil, errFixedGateStdinIdentity
+	}
+	return acquireFixedGateStdinBound(ctx, role, expected, nil, nonce, plan)
+}
+
+func acquireFixedGateStdinBound(ctx context.Context, role fixedGateStdinRole, expected fixedGateStdinIdentity, wire []byte, lateNonce, latePlan string) (*fixedGateStdinReceiver, error) {
 	if role != fixedGateTrustedChild || expected.ino == 0 || ctx == nil || ctx.Err() != nil {
 		return nil, errFixedGateStdinIdentity
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, errFixedGateStdinIdentity
 	}
-	wire, err := releaseFrameBytes(frame)
 	deadline, ok := payloadPipeDeadline(ctx)
-	if err != nil || !ok {
+	if !ok {
 		return nil, errFixedGateStdinIdentity
 	}
 	// Validate the existing, unique Go stdin owner without File.Fd(),
@@ -88,7 +106,7 @@ func acquireFixedGateStdin(ctx context.Context, role fixedGateStdinRole, expecte
 	// The trusted role transfers exclusive usage of this description
 	// before Start. The parent may briefly retain its local duplicate
 	// until closing it, but must not read, mutate or call Fd on it.
-	p := &fixedGateStdinReceiver{stdin: stdin, identity: identity, ctx: ctx, deadline: deadline, wire: wire}
+	p := &fixedGateStdinReceiver{stdin: stdin, identity: identity, ctx: ctx, deadline: deadline, wire: wire, lateNonce: lateNonce, latePlan: latePlan}
 	if err := unix.SetNonblock(0, true); err != nil {
 		return nil, errors.Join(errFixedGateStdinCustody, p.close())
 	}
@@ -187,35 +205,69 @@ func (p *fixedGateStdinReceiver) readChunk(buf []byte) (int, error) {
 // The gate still must independently recheck trusted local controls after
 // this framing observation before an actual exec. This method is not an
 // authorization, release decision or proof of execution.
-func (p *fixedGateStdinReceiver) receive() (result error) {
-	if p == nil || p.stdin == nil || p.closed.Load() || !p.used.CompareAndSwap(false, true) {
+func (p *fixedGateStdinReceiver) receive() error {
+	if p == nil || p.wire == nil {
 		return errPayloadReleaseRefused
 	}
-	defer func() { result = errors.Join(result, p.close()) }()
-	received := make([]byte, len(p.wire))
+	_, err := p.receiveFrame()
+	return err
+}
+
+func (p *fixedGateStdinReceiver) receiveLateBound() (payloadReleaseFrame, error) {
+	if p == nil || p.wire != nil || !payloadReleaseHex(p.lateNonce) || !payloadReleaseHex(p.latePlan) {
+		return payloadReleaseFrame{}, errPayloadReleaseRefused
+	}
+	return p.receiveFrame()
+}
+
+// Return a typed frame only on a complete canonical match, actual EOF and
+// successful close of the exact acquired descriptor. No partial result can
+// become a witness; cancellation observed through the final check refuses.
+func (p *fixedGateStdinReceiver) receiveFrame() (frame payloadReleaseFrame, result error) {
+	if p == nil || p.stdin == nil || p.closed.Load() || !p.used.CompareAndSwap(false, true) {
+		return payloadReleaseFrame{}, errPayloadReleaseRefused
+	}
+	defer func() {
+		result = errors.Join(result, p.close())
+		if result == nil && p.wire == nil {
+			_, result = p.remaining()
+		}
+		if result != nil {
+			frame = payloadReleaseFrame{}
+		}
+	}()
+	size := len(p.wire)
+	if p.wire == nil {
+		size = payloadReleaseFrameSize
+	}
+	received := make([]byte, size)
 	for off := 0; off < len(received); {
 		n, err := p.readChunk(received[off:])
 		if err != nil {
-			return err
+			return payloadReleaseFrame{}, err
 		}
 		if n == 0 {
-			return errPayloadReleaseRefused
+			return payloadReleaseFrame{}, errPayloadReleaseRefused
 		}
 		off += n
 	}
-	if !payloadReleaseFrameMatches(p.wire, received) {
-		return errPayloadReleaseRefused
+	if p.wire != nil && !payloadReleaseFrameMatches(p.wire, received) {
+		return payloadReleaseFrame{}, errPayloadReleaseRefused
+	}
+	decoded, err := decodePayloadReleaseFrame(received)
+	if err != nil || (p.wire == nil && (decoded.Nonce != p.lateNonce || decoded.PlanDigest != p.latePlan)) {
+		return payloadReleaseFrame{}, errPayloadReleaseRefused
 	}
 	var extra [1]byte
 	n, err := p.readChunk(extra[:])
 	if err != nil {
-		return err
+		return payloadReleaseFrame{}, err
 	}
-	if !payloadReleaseFrameAcceptedAtEOF(p.wire, received, n == 0) {
-		return errPayloadReleaseRefused
+	if n != 0 || (p.wire != nil && !payloadReleaseFrameAcceptedAtEOF(p.wire, received, n == 0)) {
+		return payloadReleaseFrame{}, errPayloadReleaseRefused
 	}
 	if _, err := p.remaining(); err != nil {
-		return err
+		return payloadReleaseFrame{}, err
 	}
-	return nil
+	return decoded, nil
 }
