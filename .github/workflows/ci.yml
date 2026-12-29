@@ -16,6 +16,7 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: go build ./...
+      - run: go test ./container -v -count=1 -run '^(TestOwnedPayloadReleasePipe|TestOwnedPayloadSessionPipeFixture|TestPayloadReleaseFrame|TestPayloadReleaseFrameActiveBoundaries)$'
       - run: go test ./... -v -race -count=1
       - run: go vet ./...
 
